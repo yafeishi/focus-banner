@@ -1,8 +1,8 @@
 import AppKit
 import ServiceManagement
 
-private func elapsedTime(from start: Date, to end: Date) -> String {
-    let seconds = Int64(max(0, end.timeIntervalSince(start)))
+private func elapsedTime(_ interval: TimeInterval) -> String {
+    let seconds = Int64(max(0, interval))
     return String(format: "%02lld:%02lld:%02lld", seconds / 3600, seconds / 60 % 60, seconds % 60)
 }
 
@@ -10,9 +10,24 @@ struct FocusGoal: Codable, Equatable {
     var id = UUID()
     var title: String
     var startedAt: Date?
+    var pausedAt: Date?
+    var pausedTime: TimeInterval?
+
+    var isPaused: Bool { pausedAt != nil }
+    var displayTitle: String { isPaused ? "已暂停 · \(title)" : title }
 
     func duration(at now: Date) -> String {
-        elapsedTime(from: startedAt ?? now, to: now)
+        let end = pausedAt ?? now
+        return elapsedTime(end.timeIntervalSince(startedAt ?? end) - (pausedTime ?? 0))
+    }
+
+    mutating func togglePause(at now: Date) {
+        if let pausedAt {
+            pausedTime = (pausedTime ?? 0) + max(0, now.timeIntervalSince(pausedAt))
+            self.pausedAt = nil
+        } else {
+            pausedAt = now
+        }
     }
 }
 
@@ -50,6 +65,17 @@ struct FocusState: Codable, Equatable {
         idleSince = nil
     }
 
+    mutating func togglePause(_ id: UUID, now: Date = Date()) {
+        guard let index = goals.firstIndex(where: { $0.id == id }) else { return }
+        goals[index].togglePause(at: now)
+    }
+
+    mutating func setAllPaused(_ paused: Bool, now: Date = Date()) {
+        for index in goals.indices where goals[index].isPaused != paused {
+            goals[index].togglePause(at: now)
+        }
+    }
+
     mutating func endGoal(_ id: UUID, now: Date = Date()) {
         guard let index = goals.firstIndex(where: { $0.id == id }) else { return }
         let finished = CompletedGoal(goal: goals.remove(at: index), finishedAt: now)
@@ -60,7 +86,7 @@ struct FocusState: Codable, Equatable {
 
     func idleDuration(at now: Date) -> String? {
         guard let idleSince else { return nil }
-        return elapsedTime(from: idleSince, to: now)
+        return elapsedTime(now.timeIntervalSince(idleSince))
     }
 }
 
@@ -224,7 +250,7 @@ final class BannerPanel: NSPanel {
 
     func render(state: FocusState, on screen: NSScreen, position: NSPoint? = nil,
                 rowLimit: Int = 3, now: Date = Date()) {
-        let titles = state.goals.map(\.title)
+        let titles = state.goals.map(\.displayTitle)
         let multiple = titles.count > 1
         let rows = multiple ? min(rowLimit, titles.count) : 0
         let listChanged = titles != displayedTitles || rows != visibleRows
@@ -237,7 +263,7 @@ final class BannerPanel: NSPanel {
             titleLabel.stringValue = titles.first ?? "无所事事"
             countLabel.isHidden = !multiple
             goalClip.isHidden = !multiple
-            rebuildGoals(multiple ? titles : [], rows: rows, now: now)
+            rebuildGoals(multiple ? titles : [], rows: rows, running: state.goals.filter { !$0.isPaused }.count, now: now)
         }
 
         let screenFrame = screen.frame
@@ -264,11 +290,11 @@ final class BannerPanel: NSPanel {
         visibleRows = rows
     }
 
-    private func rebuildGoals(_ titles: [String], rows: Int, now: Date) {
+    private func rebuildGoals(_ titles: [String], rows: Int, running: Int, now: Date) {
         (goalLabels + durationLabels).forEach { $0.removeFromSuperview() }
         firstVisibleGoal = 0
         nextScroll = titles.count > rows ? now.addingTimeInterval(3) : nil
-        countLabel.stringValue = "进行中\n\(titles.count) 项"
+        countLabel.stringValue = running == 0 ? "已暂停\n\(titles.count) 项" : "进行中\n\(running) 项"
         countLabel.maximumNumberOfLines = 2
         let scrollingTitles = titles.count > rows ? titles + titles.prefix(rows) : titles
         goalLabels = scrollingTitles.map { title in
@@ -373,7 +399,8 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var rowLimit: Int { defaults.integer(forKey: "goalRows") == 5 ? 5 : 3 }
     private let showItem = NSMenuItem(title: "显示顶部提示", action: #selector(toggleBanner), keyEquivalent: "")
     private let clickThroughItem = NSMenuItem(title: "鼠标穿透提示条", action: #selector(toggleClickThrough), keyEquivalent: "")
-    private let opacityMenu = NSMenu()
+    private let opacitySlider = NSSlider(value: 100, minValue: 40, maxValue: 100, target: nil, action: nil)
+    private let opacityValue = NSTextField(labelWithString: "100%")
     private var bannerOpacity: Int {
         let value = defaults.integer(forKey: "bannerOpacity")
         return (40...100).contains(value) ? value : 100
@@ -413,21 +440,14 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.button?.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "专注提示")
         item.button?.toolTip = "专注提示"
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.delegate = self
         menu.addItem(addItem)
         menu.addItem(.separator())
         menu.addItem(showItem)
         menu.addItem(clickThroughItem)
         menu.addItem(NSMenuItem(title: "恢复顶部居中", action: #selector(resetPosition), keyEquivalent: ""))
-        for percent in [40, 60, 80, 100] {
-            let item = NSMenuItem(title: "\(percent)%", action: #selector(changeOpacity(_:)), keyEquivalent: "")
-            item.tag = percent
-            item.target = self
-            opacityMenu.addItem(item)
-        }
-        let opacityItem = NSMenuItem(title: "提示条不透明度", action: nil, keyEquivalent: "")
-        opacityItem.submenu = opacityMenu
-        menu.addItem(opacityItem)
+        menu.addItem(makeOpacityItem())
         menu.addItem(fullScreenItem)
         let rowMenu = NSMenu()
         for item in [threeRows, fiveRows] {
@@ -467,20 +487,45 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let goals = store.state.goals
         if !goals.isEmpty {
             let editMenu = NSMenu()
+            let pauseMenu = NSMenu()
             for (index, goal) in goals.enumerated() {
                 let visibleTitle = goal.title.count > 48 ? String(goal.title.prefix(48)) + "…" : goal.title
                 let numberedTitle = "\(index + 1). \(visibleTitle)"
                 let endTitle = goals.count == 1 ? "结束当前目标" : "结束「\(numberedTitle)」"
                 menu.insertItem(goalMenuItem(endTitle, goal: goal, action: #selector(endGoal(_:))), at: index + 1)
                 editMenu.addItem(goalMenuItem(numberedTitle, goal: goal, action: #selector(editGoal(_:))))
+                let pauseAction = goal.isPaused ? "继续" : "暂停"
+                pauseMenu.addItem(goalMenuItem("\(pauseAction)「\(numberedTitle)」", goal: goal,
+                                             action: #selector(togglePause(_:))))
+            }
+            var controls: [NSMenuItem] = []
+            if goals.count > 1 && goals.contains(where: { !$0.isPaused }) {
+                controls.append(NSMenuItem(title: "全部暂停", action: #selector(pauseAll), keyEquivalent: ""))
+            }
+            if goals.count > 1 && goals.contains(where: \.isPaused) {
+                controls.append(NSMenuItem(title: "全部继续", action: #selector(resumeAll), keyEquivalent: ""))
+            }
+            if goals.count == 1, let pauseItem = pauseMenu.items.first {
+                pauseMenu.removeItem(pauseItem)
+                pauseItem.title = goals[0].isPaused ? "继续当前目标" : "暂停当前目标"
+                controls.append(pauseItem)
+            } else {
+                let pauseItem = NSMenuItem(title: "逐项暂停或继续", action: nil, keyEquivalent: "")
+                pauseItem.submenu = pauseMenu
+                controls.append(pauseItem)
             }
             let editItem = NSMenuItem(title: "编辑目标…", action: nil, keyEquivalent: "")
-            editItem.tag = 1
             editItem.submenu = editMenu
-            menu.insertItem(editItem, at: goals.count + 1)
+            controls.append(editItem)
+            for (offset, item) in controls.enumerated() {
+                item.tag = 1
+                item.target = self
+                menu.insertItem(item, at: goals.count + 1 + offset)
+            }
         }
         clickThroughItem.state = clickThrough ? .on : .off
-        for item in opacityMenu.items { item.state = item.tag == bannerOpacity ? .on : .off }
+        opacitySlider.integerValue = bannerOpacity
+        opacityValue.stringValue = "\(bannerOpacity)%"
         showItem.state = defaults.bool(forKey: "bannerVisible") ? .on : .off
         fullScreenItem.state = defaults.bool(forKey: "showInFullScreen") ? .on : .off
         threeRows.state = rowLimit == 3 ? .on : .off
@@ -537,8 +582,31 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateBanner()
     }
 
-    @objc private func changeOpacity(_ item: NSMenuItem) {
-        defaults.set(item.tag, forKey: "bannerOpacity")
+    private func makeOpacityItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "提示条不透明度", action: nil, keyEquivalent: "")
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 244, height: 49))
+        let label = NSTextField(labelWithString: "提示条不透明度")
+        label.frame = NSRect(x: 15, y: 26, width: 160, height: 17)
+        opacityValue.alignment = .right
+        opacityValue.frame = NSRect(x: 177, y: 26, width: 52, height: 17)
+        opacitySlider.frame = NSRect(x: 15, y: 4, width: 214, height: 20)
+        opacitySlider.autoresizingMask = [.width]
+        opacitySlider.setAccessibilityLabel("提示条不透明度")
+        opacitySlider.isContinuous = true
+        opacitySlider.target = self
+        opacitySlider.action = #selector(changeOpacity(_:))
+        view.addSubview(label)
+        view.addSubview(opacityValue)
+        view.addSubview(opacitySlider)
+        item.view = view
+        item.isEnabled = true
+        return item
+    }
+
+    @objc private func changeOpacity(_ slider: NSSlider) {
+        let value = slider.integerValue
+        defaults.set(value, forKey: "bannerOpacity")
+        opacityValue.stringValue = "\(value)%"
         updateBanner()
     }
 
@@ -551,6 +619,22 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.set(!defaults.bool(forKey: "showInFullScreen"), forKey: "showInFullScreen")
         banner?.orderOut(nil)
         banner = nil
+        updateBanner()
+    }
+
+    @objc private func togglePause(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        store.state.togglePause(id)
+        updateBanner()
+    }
+
+    @objc private func pauseAll() {
+        store.state.setAllPaused(true)
+        updateBanner()
+    }
+
+    @objc private func resumeAll() {
+        store.state.setAllPaused(false)
         updateBanner()
     }
 
@@ -777,7 +861,29 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
               "migrate untimed goals without losing their identity")
         check(FocusStore(defaults: testDefaults, now: midway).state.goals.first?.duration(at: midway) == "00:00:05",
               "migrated timers keep their start time after relaunch")
-        print("Parallel timers, completed history, migration, banner layout and editor checks passed.")
+        var paused = FocusState(now: start)
+        paused.saveGoal("第一项", now: start)
+        paused.saveGoal("第二项", now: start.addingTimeInterval(1))
+        let pausedID = paused.goals[0].id
+        paused.togglePause(pausedID, now: start.addingTimeInterval(3))
+        check(paused.goals.map { $0.duration(at: midway) } == ["00:00:03", "00:00:04"], "pause one independently")
+        paused.setAllPaused(true, now: midway)
+        testStore.state = paused
+        paused = FocusStore(defaults: testDefaults).state
+        check(paused.goals.allSatisfy(\.isPaused) && paused.idleSince == nil, "pause all and restore after restart")
+        check(paused.goals.map { $0.duration(at: midway.addingTimeInterval(10)) } == ["00:00:03", "00:00:04"],
+              "batch pause leaves already paused goals frozen")
+        paused.setAllPaused(false, now: midway.addingTimeInterval(10))
+        paused.togglePause(pausedID, now: midway.addingTimeInterval(12))
+        paused.endGoal(pausedID, now: midway.addingTimeInterval(30))
+        check(paused.history.first?.goal.duration(at: midway.addingTimeInterval(30)) == "00:00:05",
+              "finish while paused and exclude all paused intervals")
+        check(!paused.goals[0].isPaused && paused.goals[0].duration(at: midway.addingTimeInterval(12)) == "00:00:06",
+              "batch resume resumes independent timers")
+        let opacityItem = makeOpacityItem()
+        check(opacityItem.view?.subviews.contains(opacitySlider) == true && opacitySlider.isContinuous,
+              "the menu exposes a continuous horizontal opacity control")
+        print("Parallel timers, single and batch pause/resume, history, layout, opacity slider and editor checks passed.")
     }
 }
 
