@@ -1,0 +1,788 @@
+import AppKit
+import ServiceManagement
+
+private func elapsedTime(from start: Date, to end: Date) -> String {
+    let seconds = Int64(max(0, end.timeIntervalSince(start)))
+    return String(format: "%02lld:%02lld:%02lld", seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+struct FocusGoal: Codable, Equatable {
+    var id = UUID()
+    var title: String
+    var startedAt: Date?
+
+    func duration(at now: Date) -> String {
+        elapsedTime(from: startedAt ?? now, to: now)
+    }
+}
+
+struct CompletedGoal: Codable, Equatable {
+    let goal: FocusGoal
+    let finishedAt: Date
+}
+
+struct FocusState: Codable, Equatable {
+    private(set) var goals: [FocusGoal] = []
+    private(set) var idleSince: Date?
+    private var completed: [CompletedGoal]?
+    var history: [CompletedGoal] { completed ?? [] }
+
+    init(now: Date = Date()) {
+        idleSince = now
+    }
+
+    @discardableResult
+    mutating func startPreviouslyUntimedGoals(at now: Date) -> Bool {
+        let untimed = goals.indices.filter { goals[$0].startedAt == nil }
+        for index in untimed { goals[index].startedAt = now }
+        return !untimed.isEmpty
+    }
+
+    mutating func saveGoal(_ input: String, editing id: UUID? = nil, now: Date = Date()) {
+        let title = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        if let id {
+            guard let index = goals.firstIndex(where: { $0.id == id }) else { return }
+            goals[index].title = title
+        } else {
+            goals.append(FocusGoal(title: title, startedAt: now))
+        }
+        idleSince = nil
+    }
+
+    mutating func endGoal(_ id: UUID, now: Date = Date()) {
+        guard let index = goals.firstIndex(where: { $0.id == id }) else { return }
+        let finished = CompletedGoal(goal: goals.remove(at: index), finishedAt: now)
+        if completed == nil { completed = [] }
+        completed?.append(finished)
+        if goals.isEmpty { idleSince = now }
+    }
+
+    func idleDuration(at now: Date) -> String? {
+        guard let idleSince else { return nil }
+        return elapsedTime(from: idleSince, to: now)
+    }
+}
+
+final class FocusStore {
+    private let defaults: UserDefaults
+    var state: FocusState {
+        didSet { save() }
+    }
+
+    init(defaults: UserDefaults, now: Date = Date()) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: "focusState"),
+           let saved = try? PropertyListDecoder().decode(FocusState.self, from: data) {
+            var migrated = saved
+            let changed = migrated.startPreviouslyUntimedGoals(at: now)
+            state = migrated
+            if changed { save() }
+        } else {
+            var migrated = FocusState(now: defaults.object(forKey: "idleSince") as? Date ?? now)
+            migrated.saveGoal(defaults.string(forKey: "goal") ?? "", now: now)
+            state = migrated
+            save()
+        }
+    }
+
+    private func save() {
+        if let data = try? PropertyListEncoder().encode(state) {
+            defaults.set(data, forKey: "focusState")
+        }
+    }
+}
+
+final class BannerSurface: NSView {
+    private var dragStart: (pointer: NSPoint, origin: NSPoint)?
+    var isDragging: Bool { dragStart != nil }
+    var didDrag: (() -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        dragStart = (NSEvent.mouseLocation, window.frame.origin)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window, let dragStart else { return }
+        let pointer = NSEvent.mouseLocation
+        window.setFrameOrigin(NSPoint(x: dragStart.origin.x + pointer.x - dragStart.pointer.x,
+                                      y: dragStart.origin.y + pointer.y - dragStart.pointer.y))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let dragStart else { return }
+        self.dragStart = nil
+        if let window, window.frame.origin != dragStart.origin { didDrag?() }
+    }
+
+    func cancelDrag() { dragStart = nil }
+}
+
+final class GoalListView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+final class BannerPanel: NSPanel {
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let timerLabel = NSTextField(labelWithString: "")
+    private let idleRow = NSStackView()
+    private let countLabel = NSTextField(labelWithString: "")
+    private let goalClip = NSClipView()
+    private let goalDocument = GoalListView()
+    private let background = BannerSurface()
+    private var displayedTitles: [String]?
+    private var goalLabels: [NSTextField] = []
+    private var durationLabels: [NSTextField] = []
+    private var durationColumnWidth: CGFloat = 86
+    private let durationFont = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .medium)
+    private(set) var firstVisibleGoal = 0
+    private var nextScroll: Date?
+    private var visibleRows = 0
+    private var measuredWidth: CGFloat = 220
+    private let rowHeight: CGFloat = 34
+
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 220, height: 60),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        hidesOnDeactivate = false
+        isMovable = false
+        animationBehavior = .none
+        level = .statusBar
+        setShowsInFullScreen(true)
+        appearance = NSAppearance(named: .darkAqua)
+
+        background.wantsLayer = true
+        background.layer?.backgroundColor = NSColor(white: 0.09, alpha: 0.96).cgColor
+        background.layer?.cornerRadius = 16
+        background.layer?.borderWidth = 1
+        background.layer?.borderColor = NSColor(white: 1, alpha: 0.15).cgColor
+        contentView = background
+
+        titleLabel.font = .systemFont(ofSize: 31, weight: .semibold)
+        titleLabel.textColor = .white
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        timerLabel.font = .monospacedDigitSystemFont(ofSize: 23, weight: .medium)
+        timerLabel.textColor = NSColor(white: 0.8, alpha: 1)
+        timerLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        idleRow.orientation = .horizontal
+        idleRow.alignment = .centerY
+        idleRow.spacing = 16
+        idleRow.addArrangedSubview(titleLabel)
+        idleRow.addArrangedSubview(timerLabel)
+        idleRow.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(idleRow)
+        NSLayoutConstraint.activate([
+            idleRow.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 20),
+            idleRow.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -20),
+            idleRow.centerYAnchor.constraint(equalTo: background.centerYAnchor)
+        ])
+
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
+        countLabel.textColor = NSColor(white: 0.82, alpha: 1)
+        countLabel.alignment = .center
+        background.addSubview(countLabel)
+        goalClip.drawsBackground = false
+        goalClip.documentView = goalDocument
+        background.addSubview(goalClip)
+    }
+
+    func setShowsInFullScreen(_ enabled: Bool) {
+        var behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        if enabled { behavior.insert(.fullScreenAuxiliary) }
+        collectionBehavior = behavior
+    }
+
+    var didDrag: (() -> Void)? {
+        get { background.didDrag }
+        set { background.didDrag = newValue }
+    }
+
+    func applyAppearance(opacity: Int, clickThrough: Bool) {
+        alphaValue = CGFloat(opacity) / 100
+        if clickThrough { background.cancelDrag() }
+        ignoresMouseEvents = clickThrough
+    }
+
+    override func orderOut(_ sender: Any?) {
+        background.cancelDrag()
+        super.orderOut(sender)
+    }
+
+    func render(state: FocusState, on screen: NSScreen, position: NSPoint? = nil,
+                rowLimit: Int = 3, now: Date = Date()) {
+        let titles = state.goals.map(\.title)
+        let multiple = titles.count > 1
+        let rows = multiple ? min(rowLimit, titles.count) : 0
+        let listChanged = titles != displayedTitles || rows != visibleRows
+        let duration = state.goals.first?.duration(at: now) ?? state.idleDuration(at: now) ?? "00:00:00"
+        let timerWidthChanged = timerLabel.stringValue.count != duration.count
+
+        if !multiple && timerLabel.stringValue != duration { timerLabel.stringValue = duration }
+        if listChanged {
+            idleRow.isHidden = multiple
+            titleLabel.stringValue = titles.first ?? "无所事事"
+            countLabel.isHidden = !multiple
+            goalClip.isHidden = !multiple
+            rebuildGoals(multiple ? titles : [], rows: rows, now: now)
+        }
+
+        let screenFrame = screen.frame
+        let topInset = max(34, screen.safeAreaInsets.top + 8)
+        if !multiple && (listChanged || timerWidthChanged) {
+            measuredWidth = ceil(idleRow.fittingSize.width) + 40
+        }
+        let durationChanged = multiple && updateDurations(state.goals, now: now)
+        let width = min(measuredWidth + (multiple ? durationColumnWidth : 0), screenFrame.width - 24, 1040)
+        let height = multiple ? CGFloat(rows) * rowHeight + 20 : 60
+        let center = position.map { screenFrame.minX + $0.x * screenFrame.width } ?? screenFrame.midX
+        let top = position.map { screenFrame.minY + $0.y * screenFrame.height } ?? screenFrame.maxY - topInset
+        let x = min(max(center - width / 2, screenFrame.minX + 12), screenFrame.maxX - width - 12)
+        let y = min(max(top - height, screenFrame.minY + 8), screenFrame.maxY - topInset - height)
+        let target = NSRect(x: x, y: y, width: width, height: height).integral
+        if !background.isDragging && frame != target { setFrame(target, display: true) }
+        if multiple && (listChanged || durationChanged || goalClip.frame.width != frame.width - 118) {
+            layoutGoals(rows: rows)
+        }
+        if let nextScroll, now >= nextScroll, !background.isDragging {
+            advanceGoals(total: titles.count, rows: rows, now: now)
+        }
+        displayedTitles = titles
+        visibleRows = rows
+    }
+
+    private func rebuildGoals(_ titles: [String], rows: Int, now: Date) {
+        (goalLabels + durationLabels).forEach { $0.removeFromSuperview() }
+        firstVisibleGoal = 0
+        nextScroll = titles.count > rows ? now.addingTimeInterval(3) : nil
+        countLabel.stringValue = "进行中\n\(titles.count) 项"
+        countLabel.maximumNumberOfLines = 2
+        let scrollingTitles = titles.count > rows ? titles + titles.prefix(rows) : titles
+        goalLabels = scrollingTitles.map { title in
+            let label = NSTextField(labelWithString: title)
+            label.font = .systemFont(ofSize: 24, weight: .semibold)
+            label.textColor = .white
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
+            goalDocument.addSubview(label)
+            return label
+        }
+        durationLabels = goalLabels.map { _ in
+            let label = NSTextField(labelWithString: "")
+            label.font = durationFont
+            label.textColor = NSColor(white: 0.8, alpha: 1)
+            label.alignment = .right
+            goalDocument.addSubview(label)
+            return label
+        }
+        if let longest = goalLabels.map({ $0.intrinsicContentSize.width }).max() {
+            measuredWidth = max(240, ceil(longest) + 118)
+        }
+    }
+
+    private func updateDurations(_ goals: [FocusGoal], now: Date) -> Bool {
+        let values = goals.map { $0.duration(at: now) }
+        let longest = values.map(\.count).max() ?? 8
+        let sample = String(repeating: "0", count: longest - 4) + ":00:00"
+        let width = ceil((sample as NSString).size(withAttributes: [.font: durationFont]).width) + 4
+        let changed = width != durationColumnWidth
+        durationColumnWidth = width
+        for (index, label) in durationLabels.enumerated() {
+            let value = values[index % values.count]
+            if label.stringValue != value { label.stringValue = value }
+        }
+        return changed
+    }
+
+    private func layoutGoals(rows: Int) {
+        let width = max(1, frame.width - 118)
+        countLabel.frame = NSRect(x: 14, y: (frame.height - 44) / 2, width: 70, height: 44)
+        goalClip.frame = NSRect(x: 98, y: (frame.height - CGFloat(rows) * rowHeight) / 2,
+                                width: width, height: CGFloat(rows) * rowHeight)
+        goalDocument.frame = NSRect(x: 0, y: 0, width: width, height: CGFloat(goalLabels.count) * rowHeight)
+        for (index, label) in goalLabels.enumerated() {
+            let y = CGFloat(index) * rowHeight
+            let timerWidth = min(durationColumnWidth, width)
+            label.frame = NSRect(x: 0, y: y + 2, width: max(0, width - timerWidth - 14), height: rowHeight - 2)
+            durationLabels[index].frame = NSRect(x: width - timerWidth, y: y + 7, width: timerWidth, height: 24)
+        }
+        goalClip.scroll(to: NSPoint(x: 0, y: CGFloat(firstVisibleGoal) * rowHeight))
+    }
+
+    private func advanceGoals(total: Int, rows: Int, now: Date) {
+        guard total > rows else { return }
+        if firstVisibleGoal == total {
+            goalClip.scroll(to: .zero)
+            firstVisibleGoal = 0
+        }
+        firstVisibleGoal += 1
+        let destination = NSPoint(x: 0, y: CGFloat(firstVisibleGoal) * rowHeight)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            goalClip.scroll(to: destination)
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.28
+                goalClip.animator().setBoundsOrigin(destination)
+            }
+        }
+        nextScroll = now.addingTimeInterval(3)
+    }
+}
+
+final class GoalPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "v",
+           let editor = firstResponder as? NSTextView, editor.isEditable {
+            editor.pasteAsPlainText(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let defaults = UserDefaults.standard
+    private lazy var store = FocusStore(defaults: defaults)
+    private var banner: BannerPanel?
+    private var statusItem: NSStatusItem?
+    private var timer: Timer?
+    private var editor: GoalPanel?
+    private var historyPanel: GoalPanel?
+    private var historyText: NSTextView?
+    private var input: NSTextField?
+    private var editingGoalID: UUID?
+    private let addItem = NSMenuItem(title: "新增当前目标…", action: #selector(addGoal), keyEquivalent: "")
+    private let threeRows = NSMenuItem(title: "显示 3 项", action: #selector(changeRows(_:)), keyEquivalent: "")
+    private let fiveRows = NSMenuItem(title: "显示 5 项", action: #selector(changeRows(_:)), keyEquivalent: "")
+    private var rowLimit: Int { defaults.integer(forKey: "goalRows") == 5 ? 5 : 3 }
+    private let showItem = NSMenuItem(title: "显示顶部提示", action: #selector(toggleBanner), keyEquivalent: "")
+    private let clickThroughItem = NSMenuItem(title: "鼠标穿透提示条", action: #selector(toggleClickThrough), keyEquivalent: "")
+    private let opacityMenu = NSMenu()
+    private var bannerOpacity: Int {
+        let value = defaults.integer(forKey: "bannerOpacity")
+        return (40...100).contains(value) ? value : 100
+    }
+    private var clickThrough: Bool { defaults.bool(forKey: "bannerClickThrough") }
+    private var position: NSPoint? {
+        guard let coordinates = defaults.array(forKey: "bannerPosition") as? [Double], coordinates.count == 2 else { return nil }
+        return NSPoint(x: coordinates[0], y: coordinates[1])
+    }
+    private let fullScreenItem = NSMenuItem(title: "在全屏空间显示", action: #selector(toggleFullScreen), keyEquivalent: "")
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        defaults.register(defaults: ["bannerVisible": true, "showInFullScreen": true])
+        if CommandLine.arguments.contains("--self-test") {
+            DispatchQueue.main.async {
+                self.runSelfTests()
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
+        if CommandLine.arguments.contains("--enable-login-item") {
+            guard #available(macOS 13.0, *) else { exit(1) }
+            let service = SMAppService.mainApp
+            do {
+                if service.status == .notRegistered || service.status == .notFound { try service.register() }
+                print("Login item status: \(service.status.rawValue)")
+                exit(service.status == .enabled ? 0 : 2)
+            } catch {
+                FileHandle.standardError.write(Data("Login item registration failed: \(error)\n".utf8))
+                exit(1)
+            }
+        }
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.autosaveName = "FocusBanner"
+        item.button?.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "专注提示")
+        item.button?.toolTip = "专注提示"
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.addItem(addItem)
+        menu.addItem(.separator())
+        menu.addItem(showItem)
+        menu.addItem(clickThroughItem)
+        menu.addItem(NSMenuItem(title: "恢复顶部居中", action: #selector(resetPosition), keyEquivalent: ""))
+        for percent in [40, 60, 80, 100] {
+            let item = NSMenuItem(title: "\(percent)%", action: #selector(changeOpacity(_:)), keyEquivalent: "")
+            item.tag = percent
+            item.target = self
+            opacityMenu.addItem(item)
+        }
+        let opacityItem = NSMenuItem(title: "提示条不透明度", action: nil, keyEquivalent: "")
+        opacityItem.submenu = opacityMenu
+        menu.addItem(opacityItem)
+        menu.addItem(fullScreenItem)
+        let rowMenu = NSMenu()
+        for item in [threeRows, fiveRows] {
+            item.target = self
+            rowMenu.addItem(item)
+        }
+        let rowItem = NSMenuItem(title: "多目标显示数量", action: nil, keyEquivalent: "")
+        rowItem.submenu = rowMenu
+        menu.addItem(rowItem)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "已完成记录…", action: #selector(showHistory), keyEquivalent: ""))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "退出专注提示", action: #selector(quit), keyEquivalent: "q"))
+        for menuItem in menu.items where menuItem.action != nil { menuItem.target = self }
+        item.menu = menu
+        statusItem = item
+
+        NotificationCenter.default.addObserver(self, selector: #selector(updateBanner),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updateBanner),
+                                                          name: NSWorkspace.didWakeNotification, object: nil)
+        let clock = Timer(timeInterval: 0.5, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        RunLoop.main.add(clock, forMode: .common)
+        timer = clock
+        updateBanner()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        addGoal()
+        return false
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for item in menu.items where item.representedObject is UUID || item.tag == 1 {
+            menu.removeItem(item)
+        }
+        let goals = store.state.goals
+        if !goals.isEmpty {
+            let editMenu = NSMenu()
+            for (index, goal) in goals.enumerated() {
+                let visibleTitle = goal.title.count > 48 ? String(goal.title.prefix(48)) + "…" : goal.title
+                let numberedTitle = "\(index + 1). \(visibleTitle)"
+                let endTitle = goals.count == 1 ? "结束当前目标" : "结束「\(numberedTitle)」"
+                menu.insertItem(goalMenuItem(endTitle, goal: goal, action: #selector(endGoal(_:))), at: index + 1)
+                editMenu.addItem(goalMenuItem(numberedTitle, goal: goal, action: #selector(editGoal(_:))))
+            }
+            let editItem = NSMenuItem(title: "编辑目标…", action: nil, keyEquivalent: "")
+            editItem.tag = 1
+            editItem.submenu = editMenu
+            menu.insertItem(editItem, at: goals.count + 1)
+        }
+        clickThroughItem.state = clickThrough ? .on : .off
+        for item in opacityMenu.items { item.state = item.tag == bannerOpacity ? .on : .off }
+        showItem.state = defaults.bool(forKey: "bannerVisible") ? .on : .off
+        fullScreenItem.state = defaults.bool(forKey: "showInFullScreen") ? .on : .off
+        threeRows.state = rowLimit == 3 ? .on : .off
+        fiveRows.state = rowLimit == 5 ? .on : .off
+    }
+
+    private func goalMenuItem(_ title: String, goal: FocusGoal, action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.representedObject = goal.id
+        item.toolTip = goal.title
+        item.target = self
+        return item
+    }
+
+    @objc private func changeRows(_ item: NSMenuItem) {
+        defaults.set(item === fiveRows ? 5 : 3, forKey: "goalRows")
+        updateBanner()
+    }
+
+    @objc private func tick() {
+        updateBanner()
+    }
+
+    @objc private func updateBanner() {
+        guard defaults.bool(forKey: "bannerVisible"), let screen = NSScreen.screens.first else {
+            banner?.orderOut(nil)
+            return
+        }
+        if banner == nil {
+            let panel = BannerPanel()
+            panel.setShowsInFullScreen(defaults.bool(forKey: "showInFullScreen"))
+            panel.didDrag = { [weak self] in self?.saveBannerPosition() }
+            banner = panel
+        }
+        banner?.applyAppearance(opacity: bannerOpacity, clickThrough: clickThrough)
+        banner?.render(state: store.state, on: screen, position: position, rowLimit: rowLimit)
+        if banner?.isVisible == false { banner?.orderFrontRegardless() }
+    }
+
+    @objc private func toggleBanner() {
+        defaults.set(!defaults.bool(forKey: "bannerVisible"), forKey: "bannerVisible")
+        updateBanner()
+    }
+
+    private func saveBannerPosition() {
+        guard let banner, let bounds = NSScreen.screens.first?.frame else { return }
+        defaults.set([(banner.frame.midX - bounds.minX) / bounds.width,
+                      (banner.frame.maxY - bounds.minY) / bounds.height], forKey: "bannerPosition")
+        updateBanner()
+    }
+
+    @objc private func toggleClickThrough() {
+        defaults.set(!clickThrough, forKey: "bannerClickThrough")
+        updateBanner()
+    }
+
+    @objc private func changeOpacity(_ item: NSMenuItem) {
+        defaults.set(item.tag, forKey: "bannerOpacity")
+        updateBanner()
+    }
+
+    @objc private func resetPosition() {
+        defaults.removeObject(forKey: "bannerPosition")
+        updateBanner()
+    }
+
+    @objc private func toggleFullScreen() {
+        defaults.set(!defaults.bool(forKey: "showInFullScreen"), forKey: "showInFullScreen")
+        banner?.orderOut(nil)
+        banner = nil
+        updateBanner()
+    }
+
+    @objc private func endGoal(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        if editingGoalID == id { closeEditor() }
+        store.state.endGoal(id)
+        updateHistory()
+        updateBanner()
+    }
+
+    @objc private func showHistory() {
+        if historyPanel == nil {
+            let panel = GoalPanel(contentRect: NSRect(x: 0, y: 0, width: 500, height: 360),
+                                  styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+                                  backing: .buffered, defer: false)
+            panel.title = "已完成记录"
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.level = .floating
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+
+            let scroll = NSTextView.scrollableTextView()
+            let text = scroll.documentView as? NSTextView
+            text?.isEditable = false
+            text?.font = .systemFont(ofSize: 15)
+            text?.textContainerInset = NSSize(width: 16, height: 16)
+            panel.contentView = scroll
+            panel.center()
+            historyPanel = panel
+            historyText = text
+        }
+        updateHistory()
+        historyPanel?.orderFrontRegardless()
+        historyPanel?.makeKey()
+    }
+
+    private func updateHistory() {
+        guard let text = historyText else { return }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        let entries = store.state.history.reversed().map { entry in
+            let finished = formatter.string(from: entry.finishedAt)
+            let duration = entry.goal.duration(at: entry.finishedAt)
+            return "\(entry.goal.title)\n用时 \(duration)  ·  完成于 \(finished)"
+        }
+        text.string = entries.isEmpty ? "完成目标后，总用时会出现在这里。" : entries.joined(separator: "\n\n")
+    }
+
+    @objc private func addGoal() {
+        showEditor(goal: "")
+    }
+
+    @objc private func editGoal(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID,
+              let goal = store.state.goals.first(where: { $0.id == id }) else { return }
+        showEditor(goal: goal.title, editing: id)
+    }
+
+    private func showEditor(goal: String, editing id: UUID? = nil) {
+        if let editor, editor.isVisible, editingGoalID == id {
+            editor.makeKeyAndOrderFront(nil)
+            return
+        }
+        closeEditor()
+        editingGoalID = id
+        let panel = GoalPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 145),
+                              styleMask: [.titled, .closable, .nonactivatingPanel],
+                              backing: .buffered, defer: false)
+        panel.title = id == nil ? "新增当前目标" : "编辑当前目标"
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.level = .floating
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+
+        let field = NSTextField(string: goal)
+        field.placeholderString = "例如：整理今天的会议纪要"
+        field.lineBreakMode = .byTruncatingTail
+        field.setAccessibilityLabel("当前目标")
+        field.translatesAutoresizingMaskIntoConstraints = false
+        let label = NSTextField(labelWithString: "输入当前目标")
+        label.font = .systemFont(ofSize: 14, weight: .medium)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let cancel = NSButton(title: "取消", target: self, action: #selector(closeEditor))
+        cancel.keyEquivalent = "\u{1b}"
+        let save = NSButton(title: "保存", target: self, action: #selector(saveGoal))
+        save.keyEquivalent = "\r"
+        panel.defaultButtonCell = save.cell as? NSButtonCell
+        let buttons = NSStackView(views: [cancel, save])
+        buttons.spacing = 10
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 145))
+        panel.contentView = content
+        [label, field, buttons].forEach { content.addSubview($0) }
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            label.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            field.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 8),
+            field.leadingAnchor.constraint(equalTo: label.leadingAnchor),
+            field.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            buttons.trailingAnchor.constraint(equalTo: field.trailingAnchor),
+            buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18)
+        ])
+        editor = panel
+        input = field
+        panel.initialFirstResponder = field
+        panel.center()
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        field.selectText(nil)
+    }
+
+    @objc private func saveGoal() {
+        guard let input else { return }
+        let title = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        store.state.saveGoal(title, editing: editingGoalID)
+        closeEditor()
+        updateBanner()
+    }
+
+    @objc private func closeEditor() {
+        editor?.close()
+        editor = nil
+        input = nil
+        editingGoalID = nil
+    }
+
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    private func runSelfTests() {
+        func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+            guard condition() else {
+                FileHandle.standardError.write(Data("Self-test failed: \(message)\n".utf8))
+                exit(1)
+            }
+        }
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        let suite = "FocusBanner.Test.\(UUID().uuidString)"
+        guard let testDefaults = UserDefaults(suiteName: suite) else { preconditionFailure("Test defaults unavailable") }
+        defer { testDefaults.removePersistentDomain(forName: suite) }
+        testDefaults.set("  整理纪要  ", forKey: "goal")
+        let testStore = FocusStore(defaults: testDefaults, now: start)
+        check(testStore.state.goals.map(\.title) == ["整理纪要"], "migrate the previous goal")
+        let first = testStore.state.goals[0].id
+        testStore.state.saveGoal("整理纪要", now: start.addingTimeInterval(1))
+        testStore.state.saveGoal("  核对数据  ", editing: first, now: start.addingTimeInterval(2))
+        check(testStore.state.goals.map(\.title) == ["核对数据", "整理纪要"], "edit only the chosen goal")
+        let midway = start.addingTimeInterval(5)
+        check(testStore.state.goals.map { $0.duration(at: midway) } == ["00:00:05", "00:00:04"],
+              "parallel timers keep separate start times and editing does not reset them")
+        check(FocusStore(defaults: testDefaults).state == testStore.state, "restore both goals and their identities")
+        testStore.state.endGoal(first, now: midway)
+        check(testStore.state.goals.map(\.title) == ["整理纪要"] && testStore.state.idleSince == nil,
+              "finishing one goal leaves the other active")
+        testStore.state.endGoal(testStore.state.goals[0].id, now: start.addingTimeInterval(10))
+        testStore.state.endGoal(first, now: start.addingTimeInterval(20))
+        check(FocusStore(defaults: testDefaults).state.idleDuration(at: start.addingTimeInterval(21)) == "00:00:11",
+              "finishing the last goal starts the saved idle timer")
+        check(testStore.state.idleDuration(at: start) == "00:00:00", "clock moved backwards")
+        let history = FocusStore(defaults: testDefaults).state.history
+        check(history.map { $0.goal.duration(at: $0.finishedAt) } == ["00:00:05", "00:00:09"],
+              "completed durations survive relaunch and missing IDs do not create records")
+
+        check(NSScreen.screens.first != nil, "display is available")
+        let screen = NSScreen.screens[0]
+        let panel = BannerPanel()
+        panel.render(state: testStore.state, on: screen, now: start.addingTimeInterval(21))
+        check(panel.collectionBehavior.contains(.fullScreenAuxiliary), "full-screen flag enabled")
+        check(!panel.ignoresMouseEvents && !panel.canBecomeKey, "banner accepts dragging without stealing focus")
+        check(abs(panel.frame.midX - screen.frame.midX) <= 1 && panel.frame.height == 60, "banner centered on screen")
+        testStore.state.saveGoal(String(repeating: "长目标", count: 100))
+        for index in 2...6 { testStore.state.saveGoal("目标 \(index)") }
+        panel.render(state: testStore.state, on: screen, now: start)
+        check(panel.frame.height == 122 && panel.frame.width <= min(1040, screen.frame.width - 24) + 1,
+              "three rows fit on screen even with a long goal")
+        panel.render(state: testStore.state, on: screen, rowLimit: 5, now: start)
+        check(panel.frame.height == 190, "switch to five rows")
+        for step in 1...7 {
+            panel.render(state: testStore.state, on: screen, rowLimit: 5,
+                         now: start.addingTimeInterval(Double(step * 3)))
+            check(panel.firstVisibleGoal == (step - 1) % 6 + 1, "scroll through the list and wrap around")
+        }
+        testStore.state.endGoal(testStore.state.goals[0].id)
+        testStore.state.endGoal(testStore.state.goals[0].id)
+        panel.render(state: testStore.state, on: screen, rowLimit: 5, now: start)
+        check(panel.frame.height == 156 && panel.firstVisibleGoal == 0,
+              "completion shrinks the banner and refreshes the scroll position")
+        panel.setShowsInFullScreen(false)
+        check(!panel.collectionBehavior.contains(.fullScreenAuxiliary), "full-screen flag disabled")
+        panel.applyAppearance(opacity: 60, clickThrough: true)
+        panel.render(state: testStore.state, on: screen, position: NSPoint(x: 0.5, y: 0.5))
+        check(panel.ignoresMouseEvents && abs(panel.alphaValue - 0.6) < 0.01
+              && abs(panel.frame.maxY - screen.frame.midY) <= 1,
+              "the banner restores its position, opacity and click-through mode")
+        panel.applyAppearance(opacity: 100, clickThrough: false)
+        check(!panel.ignoresMouseEvents && panel.alphaValue == 1, "restore normal dragging and full opacity")
+        showEditor(goal: "示例目标")
+        check(editor?.isVisible == true, "goal editor is visible")
+        check(editor?.firstResponder is NSTextView, "goal editor accepts keyboard input")
+        check(input?.stringValue == "示例目标", "goal editor is initialized with the current goal")
+        if let pasteEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                            timestamp: 0, windowNumber: editor?.windowNumber ?? 0,
+                                            context: nil, characters: "v", charactersIgnoringModifiers: "v",
+                                            isARepeat: false, keyCode: 9) {
+            check(editor?.performKeyEquivalent(with: pasteEvent) == true, "Command-V reaches the goal field editor")
+        } else {
+            check(false, "construct the Command-V event")
+        }
+        check(editor?.initialFirstResponder === input, "goal field is the editor's initial responder")
+        check(editor?.defaultButtonCell?.action == #selector(saveGoal), "the default button saves the goal")
+        closeEditor()
+        struct PreviousGoal: Encodable { let id: UUID; let title: String }
+        struct PreviousState: Encodable { let goals: [PreviousGoal] }
+        let oldState = PreviousState(goals: [PreviousGoal(id: first, title: "旧版进行中目标")])
+        testDefaults.set(try? PropertyListEncoder().encode(oldState), forKey: "focusState")
+        let upgraded = FocusStore(defaults: testDefaults, now: start)
+        check(upgraded.state.goals.first?.id == first && upgraded.state.goals.first?.startedAt == start,
+              "migrate untimed goals without losing their identity")
+        check(FocusStore(defaults: testDefaults, now: midway).state.goals.first?.duration(at: midway) == "00:00:05",
+              "migrated timers keep their start time after relaunch")
+        print("Parallel timers, completed history, migration, banner layout and editor checks passed.")
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = FocusApp()
+app.delegate = delegate
+app.run()
