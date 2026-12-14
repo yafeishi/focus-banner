@@ -383,7 +383,13 @@ final class GoalPanel: NSPanel {
 }
 
 final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        super.init()
+    }
+
     private lazy var store = FocusStore(defaults: defaults)
     private var banner: BannerPanel?
     private var statusItem: NSStatusItem?
@@ -398,6 +404,14 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let fiveRows = NSMenuItem(title: "显示 5 项", action: #selector(changeRows(_:)), keyEquivalent: "")
     private var rowLimit: Int { defaults.integer(forKey: "goalRows") == 5 ? 5 : 3 }
     private let showItem = NSMenuItem(title: "显示顶部提示", action: #selector(toggleBanner), keyEquivalent: "")
+    private let snoozeItem = NSMenuItem(title: "暂时隐藏", action: nil, keyEquivalent: "")
+    private let restoreItem = NSMenuItem(title: "立即显示提示条", action: #selector(restoreBanner), keyEquivalent: "")
+    private let snoozeMinutes = [5, 15, 30, 60]
+
+    private func isSnoozed(at now: Date = Date()) -> Bool {
+        guard let until = defaults.object(forKey: "bannerHiddenUntil") as? Date else { return false }
+        return now < until
+    }
     private let clickThroughItem = NSMenuItem(title: "鼠标穿透提示条", action: #selector(toggleClickThrough), keyEquivalent: "")
     private let opacitySlider = NSSlider(value: 100, minValue: 40, maxValue: 100, target: nil, action: nil)
     private let opacityValue = NSTextField(labelWithString: "100%")
@@ -445,6 +459,20 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(addItem)
         menu.addItem(.separator())
         menu.addItem(showItem)
+        let snoozeMenu = NSMenu()
+        for minutes in snoozeMinutes {
+            let option = NSMenuItem(title: "\(minutes) 分钟", action: #selector(snoozeBanner(_:)), keyEquivalent: "")
+            option.tag = minutes
+            option.target = self
+            snoozeMenu.addItem(option)
+        }
+        snoozeMenu.addItem(.separator())
+        let manualHide = NSMenuItem(title: "直到手动恢复", action: #selector(hideUntilRestored), keyEquivalent: "")
+        manualHide.target = self
+        snoozeMenu.addItem(manualHide)
+        snoozeItem.submenu = snoozeMenu
+        menu.addItem(snoozeItem)
+        menu.addItem(restoreItem)
         menu.addItem(clickThroughItem)
         menu.addItem(NSMenuItem(title: "恢复顶部居中", action: #selector(resetPosition), keyEquivalent: ""))
         menu.addItem(makeOpacityItem())
@@ -526,7 +554,11 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clickThroughItem.state = clickThrough ? .on : .off
         opacitySlider.integerValue = bannerOpacity
         opacityValue.stringValue = "\(bannerOpacity)%"
-        showItem.state = defaults.bool(forKey: "bannerVisible") ? .on : .off
+        let bannerEnabled = defaults.bool(forKey: "bannerVisible")
+        showItem.state = bannerEnabled ? .on : .off
+        let bannerHidden = !bannerEnabled || isSnoozed()
+        snoozeItem.isHidden = bannerHidden
+        restoreItem.isHidden = !bannerHidden
         fullScreenItem.state = defaults.bool(forKey: "showInFullScreen") ? .on : .off
         threeRows.state = rowLimit == 3 ? .on : .off
         fiveRows.state = rowLimit == 5 ? .on : .off
@@ -550,8 +582,8 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func updateBanner() {
-        guard defaults.bool(forKey: "bannerVisible"), let screen = NSScreen.screens.first else {
-            banner?.orderOut(nil)
+        guard defaults.bool(forKey: "bannerVisible"), !isSnoozed(), let screen = NSScreen.screens.first else {
+            if banner?.isVisible == true { banner?.orderOut(nil) }
             return
         }
         if banner == nil {
@@ -566,7 +598,26 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleBanner() {
+        defaults.removeObject(forKey: "bannerHiddenUntil")
         defaults.set(!defaults.bool(forKey: "bannerVisible"), forKey: "bannerVisible")
+        updateBanner()
+    }
+
+    @objc private func snoozeBanner(_ item: NSMenuItem) {
+        guard snoozeMinutes.contains(item.tag) else { return }
+        defaults.set(Date().addingTimeInterval(TimeInterval(item.tag * 60)), forKey: "bannerHiddenUntil")
+        updateBanner()
+    }
+
+    @objc private func hideUntilRestored() {
+        defaults.removeObject(forKey: "bannerHiddenUntil")
+        defaults.set(false, forKey: "bannerVisible")
+        updateBanner()
+    }
+
+    @objc private func restoreBanner() {
+        defaults.removeObject(forKey: "bannerHiddenUntil")
+        defaults.set(true, forKey: "bannerVisible")
         updateBanner()
     }
 
@@ -883,7 +934,35 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let opacityItem = makeOpacityItem()
         check(opacityItem.view?.subviews.contains(opacitySlider) == true && opacitySlider.isContinuous,
               "the menu exposes a continuous horizontal opacity control")
-        print("Parallel timers, single and batch pause/resume, history, layout, opacity slider and editor checks passed.")
+        let testApp = FocusApp(defaults: testDefaults)
+        testDefaults.set(true, forKey: "bannerVisible")
+        testApp.updateBanner()
+        check(testApp.banner?.isVisible == true, "the banner is visible before snoozing")
+        let beforeSnooze = testApp.store.state
+        let option = NSMenuItem()
+        for minutes in testApp.snoozeMinutes {
+            option.tag = minutes
+            let now = Date()
+            testApp.snoozeBanner(option)
+            let deadline = now.addingTimeInterval(TimeInterval(minutes * 60))
+            check(testApp.banner?.isVisible == false && testApp.isSnoozed(at: deadline.addingTimeInterval(-1))
+                  && !testApp.isSnoozed(at: deadline.addingTimeInterval(1)), "the selected duration controls expiration")
+            testApp.restoreBanner()
+            check(testApp.banner?.isVisible == true && !testApp.isSnoozed(), "restore the banner early")
+        }
+        testApp.hideUntilRestored()
+        let reopened = FocusApp(defaults: testDefaults)
+        reopened.updateBanner()
+        check(reopened.banner == nil && !reopened.isSnoozed(), "manual hide stays hidden across restarts without a deadline")
+        testApp.restoreBanner()
+        check(testApp.banner?.isVisible == true, "restore after manual hide")
+        testApp.snoozeBanner(option)
+        testDefaults.set(Date().addingTimeInterval(-1), forKey: "bannerHiddenUntil")
+        testApp.tick()
+        check(testApp.banner?.isVisible == true && testApp.store.state == beforeSnooze,
+              "expiration restores the banner without changing goal timers")
+        testApp.banner?.orderOut(nil)
+        print("Parallel timers, pause/resume, history, layout, opacity, paste and temporary hide checks passed.")
     }
 }
 
