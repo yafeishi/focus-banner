@@ -1,5 +1,15 @@
 import AppKit
+import CoreGraphics
 import ServiceManagement
+
+private extension NSScreen {
+    var displayUUID: String? {
+        let screenNumber = NSDeviceDescriptionKey("NSScreenNumber")
+        guard let number = deviceDescription[screenNumber] as? NSNumber,
+              let uuid = CGDisplayCreateUUIDFromDisplayID(number.uint32Value)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+}
 
 private func elapsedTime(_ interval: TimeInterval) -> String {
     let seconds = Int64(max(0, interval))
@@ -16,10 +26,12 @@ struct FocusGoal: Codable, Equatable {
     var isPaused: Bool { pausedAt != nil }
     var displayTitle: String { isPaused ? "已暂停 · \(title)" : title }
 
-    func duration(at now: Date) -> String {
+    func seconds(at now: Date) -> TimeInterval {
         let end = pausedAt ?? now
-        return elapsedTime(end.timeIntervalSince(startedAt ?? end) - (pausedTime ?? 0))
+        return max(0, end.timeIntervalSince(startedAt ?? end) - (pausedTime ?? 0))
     }
+
+    func duration(at now: Date) -> String { elapsedTime(seconds(at: now)) }
 
     mutating func togglePause(at now: Date) {
         if let pausedAt {
@@ -92,6 +104,7 @@ struct FocusState: Codable, Equatable {
 
 final class FocusStore {
     private let defaults: UserDefaults
+    private var persisted: Data?
     var state: FocusState {
         didSet { save() }
     }
@@ -103,6 +116,7 @@ final class FocusStore {
             var migrated = saved
             let changed = migrated.startPreviouslyUntimedGoals(at: now)
             state = migrated
+            persisted = data
             if changed { save() }
         } else {
             var migrated = FocusState(now: defaults.object(forKey: "idleSince") as? Date ?? now)
@@ -113,10 +127,100 @@ final class FocusStore {
     }
 
     private func save() {
-        if let data = try? PropertyListEncoder().encode(state) {
-            defaults.set(data, forKey: "focusState")
-        }
+        guard let data = try? PropertyListEncoder().encode(state), data != persisted else { return }
+        persisted = data
+        defaults.set(data, forKey: "focusState")
     }
+
+    /// Adopts a state saved by another process, such as the command-line interface.
+    func reload() -> Bool {
+        guard let data = defaults.data(forKey: "focusState"), data != persisted,
+              let external = try? PropertyListDecoder().decode(FocusState.self, from: data) else { return false }
+        persisted = data
+        state = external
+        return true
+    }
+}
+
+struct CommandError: Error {
+    let message: String
+}
+
+let commandUsage = """
+    专注提示命令行接口，供 agent 与脚本调用，结果以 JSON 输出：
+      FocusBanner list                   查看进行中的目标和各自用时
+      FocusBanner add <目标>             新增目标并开始计时，返回 id
+      FocusBanner done <序号|id>         结束目标，返回用时
+      FocusBanner pause <序号|id|all>    暂停计时
+      FocusBanner resume <序号|id|all>   继续计时
+      FocusBanner history [条数]         查看已完成记录，可只取最近几条
+    序号与 id 以 list 的输出为准。
+    """
+
+/// Applies one command from an agent or script and returns the JSON reply.
+func runCommand(_ arguments: [String], on state: inout FocusState, now: Date) throws -> [String: Any] {
+    let timestamps = ISO8601DateFormatter()
+    timestamps.timeZone = .current
+    func describe(_ goal: FocusGoal, at end: Date) -> [String: Any] {
+        var entry: [String: Any] = ["id": goal.id.uuidString, "title": goal.title,
+                                    "elapsedSeconds": Int(goal.seconds(at: end))]
+        if let startedAt = goal.startedAt { entry["startedAt"] = timestamps.string(from: startedAt) }
+        return entry
+    }
+    func describeFinished(_ record: CompletedGoal) -> [String: Any] {
+        var entry = describe(record.goal, at: record.finishedAt)
+        entry["finishedAt"] = timestamps.string(from: record.finishedAt)
+        return entry
+    }
+    func goal(_ reference: String) throws -> FocusGoal {
+        if let number = Int(reference), number > 0, number <= state.goals.count {
+            return state.goals[number - 1]
+        }
+        if let match = state.goals.first(where: { $0.id.uuidString.caseInsensitiveCompare(reference) == .orderedSame }) {
+            return match
+        }
+        throw CommandError(message: "没有找到目标「\(reference)」，请先用 list 查看序号或 id。")
+    }
+
+    let target = arguments.dropFirst().joined(separator: " ")
+    var reply: [String: Any] = [:]
+    switch arguments.first {
+    case "list":
+        break
+    case "add":
+        let count = state.goals.count
+        state.saveGoal(target, now: now)
+        guard state.goals.count > count, let added = state.goals.last else {
+            throw CommandError(message: "目标内容不能为空。")
+        }
+        reply["id"] = added.id.uuidString
+    case "done":
+        state.endGoal(try goal(target).id, now: now)
+        reply["finished"] = state.history.last.map(describeFinished)
+    case "pause", "resume":
+        let paused = arguments.first == "pause"
+        if target == "all" {
+            state.setAllPaused(paused, now: now)
+        } else {
+            let chosen = try goal(target)
+            if chosen.isPaused != paused { state.togglePause(chosen.id, now: now) }
+        }
+    case "history":
+        guard let limit = target.isEmpty ? Int.max : Int(target), limit >= 0 else {
+            throw CommandError(message: "条数需要是非负整数。")
+        }
+        return ["history": state.history.suffix(limit).map(describeFinished)]
+    default:
+        throw CommandError(message: "未知命令「\(arguments.first ?? "")」。\n\(commandUsage)")
+    }
+    reply["goals"] = state.goals.enumerated().map { index, goal -> [String: Any] in
+        var entry = describe(goal, at: now)
+        entry["index"] = index + 1
+        entry["paused"] = goal.isPaused
+        return entry
+    }
+    if let idleSince = state.idleSince { reply["idleSeconds"] = Int(max(0, now.timeIntervalSince(idleSince))) }
+    return reply
 }
 
 final class BannerSurface: NSView {
@@ -578,11 +682,18 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func tick() {
+        if store.reload() {
+            if let editingGoalID, !store.state.goals.contains(where: { $0.id == editingGoalID }) { closeEditor() }
+            updateHistory()
+        }
         updateBanner()
     }
 
     @objc private func updateBanner() {
-        guard defaults.bool(forKey: "bannerVisible"), !isSnoozed(), let screen = NSScreen.screens.first else {
+        let screens = NSScreen.screens
+        let savedDisplay = defaults.string(forKey: "bannerDisplayUUID")
+        let savedScreen = savedDisplay.flatMap { uuid in screens.first { $0.displayUUID == uuid } }
+        guard defaults.bool(forKey: "bannerVisible"), !isSnoozed(), let screen = savedScreen ?? screens.first else {
             if banner?.isVisible == true { banner?.orderOut(nil) }
             return
         }
@@ -593,7 +704,8 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             banner = panel
         }
         banner?.applyAppearance(opacity: bannerOpacity, clickThrough: clickThrough)
-        banner?.render(state: store.state, on: screen, position: position, rowLimit: rowLimit)
+        let landingPosition = savedDisplay == nil || savedScreen != nil ? position : nil
+        banner?.render(state: store.state, on: screen, position: landingPosition, rowLimit: rowLimit)
         if banner?.isVisible == false { banner?.orderFrontRegardless() }
     }
 
@@ -621,8 +733,10 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateBanner()
     }
 
-    private func saveBannerPosition() {
-        guard let banner, let bounds = NSScreen.screens.first?.frame else { return }
+    private func saveBannerPosition(at pointer: NSPoint = NSEvent.mouseLocation) {
+        guard let banner, let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? banner.screen else { return }
+        let bounds = screen.frame
+        defaults.set(screen.displayUUID, forKey: "bannerDisplayUUID")
         defaults.set([(banner.frame.midX - bounds.minX) / bounds.width,
                       (banner.frame.maxY - bounds.minY) / bounds.height], forKey: "bannerPosition")
         updateBanner()
@@ -663,6 +777,7 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func resetPosition() {
         defaults.removeObject(forKey: "bannerPosition")
+        defaults.removeObject(forKey: "bannerDisplayUUID")
         updateBanner()
     }
 
@@ -961,10 +1076,90 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         testApp.tick()
         check(testApp.banner?.isVisible == true && testApp.store.state == beforeSnooze,
               "expiration restores the banner without changing goal timers")
+        let external = FocusStore(defaults: testDefaults)
+        let removed = external.state.goals[0].id
+        testApp.showEditor(goal: "即将被命令行结束", editing: removed)
+        external.state.endGoal(removed)
+        testApp.tick()
+        check(testApp.store.state == external.state && testApp.editor == nil,
+              "the running app adopts goals changed by another process")
+        if let destination = NSScreen.screens.dropFirst().first, let uuid = destination.displayUUID,
+           let banner = testApp.banner {
+            let pointer = NSPoint(x: destination.frame.midX, y: destination.frame.midY)
+            banner.setFrameOrigin(NSPoint(x: pointer.x - banner.frame.width / 2, y: pointer.y))
+            testApp.saveBannerPosition(at: pointer)
+            testApp.tick()
+            check(testDefaults.string(forKey: "bannerDisplayUUID") == uuid && destination.frame.contains(banner.frame),
+                  "dropping on a second display keeps the banner there on refresh")
+            print("Second-display placement check passed.")
+        }
+        testDefaults.set("disconnected-display", forKey: "bannerDisplayUUID")
+        testDefaults.set([0.5, 0.5], forKey: "bannerPosition")
+        testApp.tick()
+        check(abs((testApp.banner?.frame.midX ?? 0) - screen.frame.midX) <= 1
+              && (testApp.banner?.frame.maxY ?? 0) > screen.frame.midY
+              && testDefaults.string(forKey: "bannerDisplayUUID") == "disconnected-display",
+              "a missing display falls back to the default location without forgetting the saved display")
+        testApp.resetPosition()
+        check(testApp.position == nil && testDefaults.string(forKey: "bannerDisplayUUID") == nil,
+              "reset clears both saved display and position")
         testApp.banner?.orderOut(nil)
-        print("Parallel timers, pause/resume, history, layout, opacity, paste and temporary hide checks passed.")
+
+        var scripted = FocusState(now: start)
+        let added = try? runCommand(["add", "写", "周报"], on: &scripted, now: start)
+        check(scripted.goals.map(\.title) == ["写 周报"] && added?["id"] as? String == scripted.goals[0].id.uuidString,
+              "a command adds a goal and reports its id")
+        _ = try? runCommand(["add", "回邮件"], on: &scripted, now: start)
+        _ = try? runCommand(["pause", "1"], on: &scripted, now: start.addingTimeInterval(4))
+        _ = try? runCommand(["pause", "1"], on: &scripted, now: start.addingTimeInterval(6))
+        check(scripted.goals.map(\.isPaused) == [true, false], "pausing by number does not toggle a paused goal")
+        _ = try? runCommand(["resume", "all"], on: &scripted, now: start.addingTimeInterval(10))
+        let finished = try? runCommand(["done", scripted.goals[0].id.uuidString.lowercased()], on: &scripted,
+                                       now: start.addingTimeInterval(12))
+        check((finished?["finished"] as? [String: Any])?["elapsedSeconds"] as? Int == 6
+              && (finished?["goals"] as? [[String: Any]])?.map { $0["title"] as? String } == ["回邮件"],
+              "finishing by id reports the time spent and the remaining goals")
+        check((try? runCommand(["done", "9"], on: &scripted, now: start)) == nil
+              && (try? runCommand(["add", " "], on: &scripted, now: start)) == nil
+              && (try? runCommand(["stop"], on: &scripted, now: start)) == nil && scripted.goals.count == 1,
+              "unknown goals, empty titles and unknown commands change nothing")
+        _ = try? runCommand(["done", "1"], on: &scripted, now: start.addingTimeInterval(12))
+        let idle = try? runCommand(["list"], on: &scripted, now: start.addingTimeInterval(15))
+        let recent = try? runCommand(["history", "1"], on: &scripted, now: start)
+        check(idle?["idleSeconds"] as? Int == 3
+              && (recent?["history"] as? [[String: Any]])?.map { $0["title"] as? String } == ["回邮件"],
+              "list reports idle time and history returns the latest records")
+        print("Parallel timers, pause/resume, history, layout, opacity, paste, temporary hide and command checks passed.")
     }
 }
+
+/// Serves a command typed after the executable name, without starting the menu bar app.
+func serveCommandLine(_ arguments: [String]) {
+    guard let command = arguments.first, !command.hasPrefix("-") else { return }
+    if command == "help" {
+        print(commandUsage)
+        exit(0)
+    }
+    let store = FocusStore(defaults: .standard)
+    var state = store.state
+    do {
+        let reply = try runCommand(arguments, on: &state, now: Date())
+        if state != store.state {
+            store.state = state
+            guard UserDefaults.standard.synchronize() else { throw CommandError(message: "无法保存目标。") }
+        }
+        let json = try JSONSerialization.data(withJSONObject: reply,
+                                              options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        print(String(decoding: json, as: UTF8.self))
+        exit(0)
+    } catch {
+        let message = (error as? CommandError)?.message ?? "\(error)"
+        FileHandle.standardError.write(Data("\(message)\n".utf8))
+        exit(1)
+    }
+}
+
+serveCommandLine(Array(CommandLine.arguments.dropFirst()))
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
