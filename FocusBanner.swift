@@ -22,6 +22,8 @@ struct FocusGoal: Codable, Equatable {
     var startedAt: Date?
     var pausedAt: Date?
     var pausedTime: TimeInterval?
+    /// Set when the goal was paused because the Mac went to sleep, so waking resumes only these goals.
+    var pausedBySleep: Bool?
 
     var isPaused: Bool { pausedAt != nil }
     var displayTitle: String { isPaused ? "已暂停 · \(title)" : title }
@@ -40,6 +42,7 @@ struct FocusGoal: Codable, Equatable {
         } else {
             pausedAt = now
         }
+        pausedBySleep = nil
     }
 }
 
@@ -86,6 +89,29 @@ struct FocusState: Codable, Equatable {
         for index in goals.indices where goals[index].isPaused != paused {
             goals[index].togglePause(at: now)
         }
+    }
+
+    /// Pauses every running goal when the Mac goes to sleep, such as when the lid is closed.
+    @discardableResult
+    mutating func pauseForSleep(at now: Date = Date()) -> Bool {
+        var changed = false
+        for index in goals.indices where !goals[index].isPaused {
+            goals[index].togglePause(at: now)
+            goals[index].pausedBySleep = true
+            changed = true
+        }
+        return changed
+    }
+
+    /// Resumes the goals that sleep paused; goals the user paused stay paused.
+    @discardableResult
+    mutating func resumeAfterSleep(at now: Date = Date()) -> Bool {
+        var changed = false
+        for index in goals.indices where goals[index].isPaused && goals[index].pausedBySleep == true {
+            goals[index].togglePause(at: now)
+            changed = true
+        }
+        return changed
     }
 
     mutating func endGoal(_ id: UUID, now: Date = Date()) {
@@ -589,6 +615,9 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        // Goals still marked as paused by sleep were left behind by a shutdown or crash while asleep.
+        store.state.resumeAfterSleep()
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.autosaveName = "FocusBanner"
         item.button?.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "专注提示")
@@ -637,7 +666,9 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         NotificationCenter.default.addObserver(self, selector: #selector(updateBanner),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updateBanner),
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemWillSleep),
+                                                          name: NSWorkspace.willSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemDidWake),
                                                           name: NSWorkspace.didWakeNotification, object: nil)
         let clock = Timer(timeInterval: 0.5, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
         RunLoop.main.add(clock, forMode: .common)
@@ -718,6 +749,19 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func changeRows(_ item: NSMenuItem) {
         defaults.set(item === fiveRows ? 5 : 3, forKey: "goalRows")
+        updateBanner()
+    }
+
+    /// Closing the lid puts the Mac to sleep; pause running goals so time asleep is not counted.
+    @objc private func systemWillSleep() {
+        guard store.state.pauseForSleep() else { return }
+        _ = defaults.synchronize()
+        updateBanner()
+    }
+
+    /// Opening the lid wakes the Mac; resume only the goals that sleep paused.
+    @objc private func systemDidWake() {
+        store.state.resumeAfterSleep()
         updateBanner()
     }
 
@@ -1108,6 +1152,36 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
               "finish while paused and exclude all paused intervals")
         check(!paused.goals[0].isPaused && paused.goals[0].duration(at: midway.addingTimeInterval(12)) == "00:00:06",
               "batch resume resumes independent timers")
+        var sleeping = FocusState(now: start)
+        sleeping.saveGoal("合盖前进行", now: start)
+        sleeping.saveGoal("手动暂停", now: start)
+        sleeping.saveGoal("已结束", now: start)
+        sleeping.togglePause(sleeping.goals[1].id, now: start.addingTimeInterval(2))
+        sleeping.endGoal(sleeping.goals[2].id, now: start.addingTimeInterval(3))
+        let sleepAt = start.addingTimeInterval(10)
+        let wakeAt = start.addingTimeInterval(70)
+        sleeping.pauseForSleep(at: sleepAt)
+        check(sleeping.goals.allSatisfy(\.isPaused), "going to sleep pauses every running goal")
+        check(sleeping.goals.map { $0.duration(at: wakeAt) } == ["00:00:10", "00:00:02"],
+              "time asleep with the lid closed is not counted")
+        testStore.state = sleeping
+        let restoredSleep = FocusStore(defaults: testDefaults).state
+        check(restoredSleep.goals.map(\.pausedBySleep) == [true, nil],
+              "the sleep pause flag survives a relaunch")
+        sleeping.resumeAfterSleep(at: wakeAt)
+        check(sleeping.goals.map(\.isPaused) == [false, true],
+              "waking resumes only the goals that sleep paused")
+        check(sleeping.goals[0].duration(at: wakeAt.addingTimeInterval(5)) == "00:00:15"
+              && sleeping.goals[1].duration(at: wakeAt.addingTimeInterval(5)) == "00:00:02",
+              "timers continue from where sleep stopped them")
+        var resumedByHand = FocusState(now: start)
+        resumedByHand.saveGoal("手动继续", now: start)
+        resumedByHand.pauseForSleep(at: start.addingTimeInterval(5))
+        resumedByHand.setAllPaused(false, now: start.addingTimeInterval(8))
+        resumedByHand.resumeAfterSleep(at: start.addingTimeInterval(20))
+        check(!resumedByHand.goals[0].isPaused
+              && resumedByHand.goals[0].duration(at: start.addingTimeInterval(20)) == "00:00:17",
+              "a manual resume during a sleep pause is kept when the Mac wakes")
         let opacityItem = makeOpacityItem()
         let sizeItem = makeScaleItem(title: "显示大小", value: sizeValue, slider: sizeSlider,
                                     action: #selector(changeBannerScale(_:)))
@@ -1201,7 +1275,18 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
               && testDefaults.object(forKey: "bannerFontScale") == nil
               && testApp.banner?.frame.height == 91,
               "the single size control updates the banner and retires the separate font setting")
-        print("Parallel timers, pause/resume, history, layout, opacity, unified size, paste, temporary hide and command checks passed.")
+        var lid = FocusState(now: start)
+        lid.saveGoal("合盖任务", now: start)
+        testStore.state = lid
+        testApp.tick()
+        testApp.systemWillSleep()
+        check(testApp.store.state.goals.allSatisfy(\.isPaused)
+              && FocusStore(defaults: testDefaults).state.goals.allSatisfy(\.isPaused),
+              "the app pauses running goals when the Mac goes to sleep")
+        testApp.systemDidWake()
+        check(testApp.store.state.goals.allSatisfy { !$0.isPaused },
+              "the app resumes sleep-paused goals when the Mac wakes")
+        print("Parallel timers, pause/resume, sleep pause, history, layout, opacity, unified size, paste, temporary hide and command checks passed.")
     }
 }
 
