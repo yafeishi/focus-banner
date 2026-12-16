@@ -272,12 +272,13 @@ final class BannerPanel: NSPanel {
     private var goalLabels: [NSTextField] = []
     private var durationLabels: [NSTextField] = []
     private var durationColumnWidth: CGFloat = 86
-    private let durationFont = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .medium)
+    private var durationFont = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .medium)
     private(set) var firstVisibleGoal = 0
     private var nextScroll: Date?
     private var visibleRows = 0
     private var measuredWidth: CGFloat = 220
-    private let rowHeight: CGFloat = 34
+    private var rowHeight: CGFloat = 34
+    private var appliedScale: CGFloat = 1
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 220, height: 60),
@@ -347,6 +348,20 @@ final class BannerPanel: NSPanel {
         ignoresMouseEvents = clickThrough
     }
 
+    /// Scales the banner and its type by the same amount, keeping text filled to the frame.
+    func applyScale(_ percent: Int) {
+        let scale = CGFloat(percent) / 100
+        guard scale != appliedScale else { return }
+        appliedScale = scale
+        rowHeight = (34 * scale).rounded()
+        background.layer?.cornerRadius = (16 * scale).rounded(.toNearestOrAwayFromZero)
+        titleLabel.font = .systemFont(ofSize: (31 * scale).rounded(), weight: .semibold)
+        timerLabel.font = .monospacedDigitSystemFont(ofSize: (23 * scale).rounded(), weight: .medium)
+        countLabel.font = .monospacedDigitSystemFont(ofSize: (16 * scale).rounded(), weight: .semibold)
+        durationFont = .monospacedDigitSystemFont(ofSize: (17 * scale).rounded(), weight: .medium)
+        displayedTitles = nil
+    }
+
     override func orderOut(_ sender: Any?) {
         background.cancelDrag()
         super.orderOut(sender)
@@ -376,15 +391,20 @@ final class BannerPanel: NSPanel {
             measuredWidth = ceil(idleRow.fittingSize.width) + 40
         }
         let durationChanged = multiple && updateDurations(state.goals, now: now)
-        let width = min(measuredWidth + (multiple ? durationColumnWidth : 0), screenFrame.width - 24, 1040)
-        let height = multiple ? CGFloat(rows) * rowHeight + 20 : 60
+        let widthLimit = min(screenFrame.width - 24, appliedScale == 1 ? 1040 : (1040 * appliedScale).rounded())
+        let width = min(measuredWidth + (multiple ? durationColumnWidth : 0), widthLimit)
+        let singleHeight: CGFloat = appliedScale == 1 ? 60 : max(36, (60 * appliedScale).rounded())
+        let listPadding: CGFloat = appliedScale == 1 ? 20 : max(12, (20 * appliedScale).rounded())
+        let height = multiple ? CGFloat(rows) * rowHeight + listPadding : singleHeight
         let center = position.map { screenFrame.minX + $0.x * screenFrame.width } ?? screenFrame.midX
         let top = position.map { screenFrame.minY + $0.y * screenFrame.height } ?? screenFrame.maxY - topInset
         let x = min(max(center - width / 2, screenFrame.minX + 12), screenFrame.maxX - width - 12)
         let y = min(max(top - height, screenFrame.minY + 8), screenFrame.maxY - topInset - height)
-        let target = NSRect(x: x, y: y, width: width, height: height).integral
+        let target = appliedScale == 1
+            ? NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height)
+            : NSRect(x: x, y: y, width: width, height: height).integral
         if !background.isDragging && frame != target { setFrame(target, display: true) }
-        if multiple && (listChanged || durationChanged || goalClip.frame.width != frame.width - 118) {
+        if multiple && (listChanged || durationChanged || abs(goalClip.frame.width - (frame.width - (118 * appliedScale).rounded())) > 1) {
             layoutGoals(rows: rows)
         }
         if let nextScroll, now >= nextScroll, !background.isDragging {
@@ -403,7 +423,7 @@ final class BannerPanel: NSPanel {
         let scrollingTitles = titles.count > rows ? titles + titles.prefix(rows) : titles
         goalLabels = scrollingTitles.map { title in
             let label = NSTextField(labelWithString: title)
-            label.font = .systemFont(ofSize: 24, weight: .semibold)
+            label.font = .systemFont(ofSize: (24 * appliedScale).rounded(), weight: .semibold)
             label.textColor = .white
             label.lineBreakMode = .byTruncatingTail
             label.maximumNumberOfLines = 1
@@ -419,7 +439,7 @@ final class BannerPanel: NSPanel {
             return label
         }
         if let longest = goalLabels.map({ $0.intrinsicContentSize.width }).max() {
-            measuredWidth = max(240, ceil(longest) + 118)
+            measuredWidth = max((240 * appliedScale).rounded(), ceil(longest) + (118 * appliedScale).rounded())
         }
     }
 
@@ -438,16 +458,24 @@ final class BannerPanel: NSPanel {
     }
 
     private func layoutGoals(rows: Int) {
-        let width = max(1, frame.width - 118)
-        countLabel.frame = NSRect(x: 14, y: (frame.height - 44) / 2, width: 70, height: 44)
-        goalClip.frame = NSRect(x: 98, y: (frame.height - CGFloat(rows) * rowHeight) / 2,
+        let gutter = (118 * appliedScale).rounded()
+        let countWidth = (70 * appliedScale).rounded()
+        let countHeight = max(28, (44 * appliedScale).rounded())
+        let width = max(1, frame.width - gutter)
+        countLabel.frame = NSRect(x: (14 * appliedScale).rounded(), y: (frame.height - countHeight) / 2,
+                                  width: countWidth, height: countHeight)
+        goalClip.frame = NSRect(x: gutter - (20 * appliedScale).rounded(),
+                                y: (frame.height - CGFloat(rows) * rowHeight) / 2,
                                 width: width, height: CGFloat(rows) * rowHeight)
         goalDocument.frame = NSRect(x: 0, y: 0, width: width, height: CGFloat(goalLabels.count) * rowHeight)
+        let timerHeight = max(14, (24 * appliedScale).rounded())
         for (index, label) in goalLabels.enumerated() {
             let y = CGFloat(index) * rowHeight
             let timerWidth = min(durationColumnWidth, width)
             label.frame = NSRect(x: 0, y: y + 2, width: max(0, width - timerWidth - 14), height: rowHeight - 2)
-            durationLabels[index].frame = NSRect(x: width - timerWidth, y: y + 7, width: timerWidth, height: 24)
+            durationLabels[index].frame = NSRect(x: width - timerWidth,
+                                                 y: y + max(1, (rowHeight - timerHeight) / 2),
+                                                 width: timerWidth, height: timerHeight)
         }
         goalClip.scroll(to: NSPoint(x: 0, y: CGFloat(firstVisibleGoal) * rowHeight))
     }
@@ -519,9 +547,17 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let clickThroughItem = NSMenuItem(title: "鼠标穿透提示条", action: #selector(toggleClickThrough), keyEquivalent: "")
     private let opacitySlider = NSSlider(value: 100, minValue: 40, maxValue: 100, target: nil, action: nil)
     private let opacityValue = NSTextField(labelWithString: "100%")
+    private let sizeSlider = NSSlider(value: 100, minValue: 70, maxValue: 180, target: nil, action: nil)
+    private let sizeValue = NSTextField(labelWithString: "100%")
     private var bannerOpacity: Int {
         let value = defaults.integer(forKey: "bannerOpacity")
         return (40...100).contains(value) ? value : 100
+    }
+    private var bannerScale: Int {
+        let saved = defaults.integer(forKey: "bannerScale")
+        let legacyFont = defaults.integer(forKey: "bannerFontScale")
+        let value = (70...180).contains(saved) ? saved : legacyFont
+        return (70...180).contains(value) ? value : 100
     }
     private var clickThrough: Bool { defaults.bool(forKey: "bannerClickThrough") }
     private var position: NSPoint? {
@@ -580,6 +616,8 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(clickThroughItem)
         menu.addItem(NSMenuItem(title: "恢复顶部居中", action: #selector(resetPosition), keyEquivalent: ""))
         menu.addItem(makeOpacityItem())
+        menu.addItem(makeScaleItem(title: "显示大小", value: sizeValue, slider: sizeSlider,
+                                  action: #selector(changeBannerScale(_:))))
         menu.addItem(fullScreenItem)
         let rowMenu = NSMenu()
         for item in [threeRows, fiveRows] {
@@ -658,6 +696,8 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clickThroughItem.state = clickThrough ? .on : .off
         opacitySlider.integerValue = bannerOpacity
         opacityValue.stringValue = "\(bannerOpacity)%"
+        sizeSlider.integerValue = bannerScale
+        sizeValue.stringValue = "\(bannerScale)%"
         let bannerEnabled = defaults.bool(forKey: "bannerVisible")
         showItem.state = bannerEnabled ? .on : .off
         let bannerHidden = !bannerEnabled || isSnoozed()
@@ -704,6 +744,7 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             banner = panel
         }
         banner?.applyAppearance(opacity: bannerOpacity, clickThrough: clickThrough)
+        banner?.applyScale(bannerScale)
         let landingPosition = savedDisplay == nil || savedScreen != nil ? position : nil
         banner?.render(state: store.state, on: screen, position: landingPosition, rowLimit: rowLimit)
         if banner?.isVisible == false { banner?.orderFrontRegardless() }
@@ -748,21 +789,26 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func makeOpacityItem() -> NSMenuItem {
-        let item = NSMenuItem(title: "提示条不透明度", action: nil, keyEquivalent: "")
+        makeScaleItem(title: "提示条不透明度", value: opacityValue, slider: opacitySlider,
+                      action: #selector(changeOpacity(_:)))
+    }
+
+    private func makeScaleItem(title: String, value: NSTextField, slider: NSSlider, action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 244, height: 49))
-        let label = NSTextField(labelWithString: "提示条不透明度")
+        let label = NSTextField(labelWithString: title)
         label.frame = NSRect(x: 15, y: 26, width: 160, height: 17)
-        opacityValue.alignment = .right
-        opacityValue.frame = NSRect(x: 177, y: 26, width: 52, height: 17)
-        opacitySlider.frame = NSRect(x: 15, y: 4, width: 214, height: 20)
-        opacitySlider.autoresizingMask = [.width]
-        opacitySlider.setAccessibilityLabel("提示条不透明度")
-        opacitySlider.isContinuous = true
-        opacitySlider.target = self
-        opacitySlider.action = #selector(changeOpacity(_:))
+        value.alignment = .right
+        value.frame = NSRect(x: 177, y: 26, width: 52, height: 17)
+        slider.frame = NSRect(x: 15, y: 4, width: 214, height: 20)
+        slider.autoresizingMask = [.width]
+        slider.setAccessibilityLabel(title)
+        slider.isContinuous = true
+        slider.target = self
+        slider.action = action
         view.addSubview(label)
-        view.addSubview(opacityValue)
-        view.addSubview(opacitySlider)
+        view.addSubview(value)
+        view.addSubview(slider)
         item.view = view
         item.isEnabled = true
         return item
@@ -772,6 +818,14 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let value = slider.integerValue
         defaults.set(value, forKey: "bannerOpacity")
         opacityValue.stringValue = "\(value)%"
+        updateBanner()
+    }
+
+    @objc private func changeBannerScale(_ slider: NSSlider) {
+        let value = min(180, max(70, slider.integerValue))
+        defaults.set(value, forKey: "bannerScale")
+        defaults.removeObject(forKey: "bannerFontScale")
+        sizeValue.stringValue = "\(value)%"
         updateBanner()
     }
 
@@ -982,6 +1036,14 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.render(state: testStore.state, on: screen, now: start)
         check(panel.frame.height == 122 && panel.frame.width <= min(1040, screen.frame.width - 24) + 1,
               "three rows fit on screen even with a long goal")
+        panel.applyScale(150)
+        panel.render(state: testStore.state, on: screen, now: start)
+        check(panel.frame.height == 184, "banner and type scale together")
+        let scaledTitle = panel.contentView?.subviews.compactMap { $0 as? NSTextField }.first { $0.font?.pointSize == 24 }
+        check(scaledTitle != nil, "type stays filled to the scaled frame")
+        panel.applyScale(100)
+        panel.render(state: testStore.state, on: screen, now: start)
+        check(panel.frame.height == 122, "the original banner size is restored")
         panel.render(state: testStore.state, on: screen, rowLimit: 5, now: start)
         check(panel.frame.height == 190, "switch to five rows")
         for step in 1...7 {
@@ -1047,8 +1109,11 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         check(!paused.goals[0].isPaused && paused.goals[0].duration(at: midway.addingTimeInterval(12)) == "00:00:06",
               "batch resume resumes independent timers")
         let opacityItem = makeOpacityItem()
-        check(opacityItem.view?.subviews.contains(opacitySlider) == true && opacitySlider.isContinuous,
-              "the menu exposes a continuous horizontal opacity control")
+        let sizeItem = makeScaleItem(title: "显示大小", value: sizeValue, slider: sizeSlider,
+                                    action: #selector(changeBannerScale(_:)))
+        check(opacityItem.view?.subviews.contains(opacitySlider) == true && opacitySlider.isContinuous
+              && sizeItem.view?.subviews.contains(sizeSlider) == true && sizeSlider.isContinuous,
+              "the menu exposes one continuous control that scales the banner and its type together")
         let testApp = FocusApp(defaults: testDefaults)
         testDefaults.set(true, forKey: "bannerVisible")
         testApp.updateBanner()
@@ -1129,7 +1194,14 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         check(idle?["idleSeconds"] as? Int == 3
               && (recent?["history"] as? [[String: Any]])?.map { $0["title"] as? String } == ["回邮件"],
               "list reports idle time and history returns the latest records")
-        print("Parallel timers, pause/resume, history, layout, opacity, paste, temporary hide and command checks passed.")
+        testDefaults.set(130, forKey: "bannerFontScale")
+        sizeSlider.integerValue = 150
+        testApp.changeBannerScale(sizeSlider)
+        check(testDefaults.integer(forKey: "bannerScale") == 150
+              && testDefaults.object(forKey: "bannerFontScale") == nil
+              && testApp.banner?.frame.height == 91,
+              "the single size control updates the banner and retires the separate font setting")
+        print("Parallel timers, pause/resume, history, layout, opacity, unified size, paste, temporary hide and command checks passed.")
     }
 }
 
