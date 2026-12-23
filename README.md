@@ -17,11 +17,13 @@
 
 从 [Releases](../../releases) 下载 `专注提示-macOS.zip`，解压后把 `专注提示.app` 放进 `~/Applications`（或 `/Applications`）并打开即可。应用为本地 ad-hoc 签名，首次打开如被系统拦截，请在「系统设置 → 隐私与安全性」中允许。
 
-开机自动启动（macOS 13+）：
+开机自动启动（写入用户级 LaunchAgent，`RunAtLoad=true`）：
 
 ```bash
-"$HOME/Applications/专注提示.app/Contents/MacOS/FocusBanner" --enable-login-item
+"$HOME/Applications/专注提示.app/Contents/MacOS/FocusBanner" --install-login-agent
 ```
+
+`--enable-login-item` 会先尝试 macOS 13+ 的 `SMAppService`，失败时自动回退到同一 LaunchAgent 方案。
 
 ## 使用
 
@@ -41,9 +43,19 @@ BIN="$HOME/Applications/专注提示.app/Contents/MacOS/FocusBanner"
 "$BIN" list                    # 进行中的目标、各自用时与暂停状态；无目标时含 idleSeconds
 "$BIN" add 写周报              # 新增目标并开始计时
 "$BIN" done <序号|id>          # 结束目标，返回该目标用时
+"$BIN" rename <序号|id> 新标题 # 修改目标标题，保留原计时
 "$BIN" pause <序号|id|all>     # 暂停
 "$BIN" resume <序号|id|all>    # 继续
 "$BIN" history [条数]          # 已完成记录
+"$BIN" hide [分钟]             # 隐藏提示条：不填则直到 show；填分钟数则暂时隐藏
+"$BIN" show                    # 立即显示提示条
+"$BIN" status                  # 查看提示条显示设置
+"$BIN" opacity <40-100>        # 提示条不透明度
+"$BIN" size <70-180>           # 提示条与字体大小
+"$BIN" click-through <on|off>  # 鼠标穿透
+"$BIN" fullscreen <on|off>     # 在全屏空间显示
+"$BIN" rows <3|5>              # 多目标显示数量
+"$BIN" reset-position          # 恢复顶部居中
 "$BIN" help                    # 查看用法
 ```
 
@@ -71,5 +83,5 @@ codesign --force --sign - "专注提示.app"
 ## 说明
 
 - 合盖休眠按系统休眠通知处理：若接着外接显示器和电源进入合盖模式，系统并未休眠，目标会继续计时。
-- 提示条的显示设置（隐藏、透明度、大小、位置、行数等）仅在菜单里提供，不在命令行接口内。
+- 提示条的显示设置（隐藏、透明度、大小、位置、行数等）既可在菜单里调整，也可用对应命令行修改，应用运行中约 0.5 秒内生效。
 - 菜单操作与命令行同时写入时，后写入的一方会覆盖先写入的一方。

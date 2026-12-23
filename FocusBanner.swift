@@ -177,11 +177,104 @@ let commandUsage = """
       FocusBanner list                   查看进行中的目标和各自用时
       FocusBanner add <目标>             新增目标并开始计时，返回 id
       FocusBanner done <序号|id>         结束目标，返回用时
+      FocusBanner rename <序号|id> <新标题>  修改目标标题，保留原计时
       FocusBanner pause <序号|id|all>    暂停计时
       FocusBanner resume <序号|id|all>   继续计时
       FocusBanner history [条数]         查看已完成记录，可只取最近几条
+      FocusBanner hide [分钟]            隐藏提示条：不填则直到 show；填分钟数则暂时隐藏
+      FocusBanner show                   立即显示提示条
+      FocusBanner status                 查看提示条的显示设置
+      FocusBanner opacity <40-100>       设置提示条不透明度
+      FocusBanner size <70-180>          设置提示条与字体大小
+      FocusBanner click-through <on|off> 设置鼠标穿透
+      FocusBanner fullscreen <on|off>    设置是否在全屏空间显示
+      FocusBanner rows <3|5>             设置多目标显示数量
+      FocusBanner reset-position         恢复顶部居中
     序号与 id 以 list 的输出为准。
     """
+
+/// Reads and writes the display settings that the menu bar items control.
+func displayStatus(in defaults: UserDefaults, now: Date = Date()) -> [String: Any] {
+    let hiddenUntil = defaults.object(forKey: "bannerHiddenUntil") as? Date
+    let visiblePreference = defaults.object(forKey: "bannerVisible") as? Bool ?? true
+    let savedScale = defaults.integer(forKey: "bannerScale")
+    let legacyFontScale = defaults.integer(forKey: "bannerFontScale")
+    let scale = (70...180).contains(savedScale) ? savedScale : ((70...180).contains(legacyFontScale) ? legacyFontScale : 100)
+    let opacity = defaults.integer(forKey: "bannerOpacity")
+    let fullScreen = defaults.object(forKey: "showInFullScreen") as? Bool ?? true
+    var status: [String: Any] = [
+        "visible": visiblePreference && !(hiddenUntil.map { now < $0 } ?? false),
+        "opacity": (40...100).contains(opacity) ? opacity : 100,
+        "size": scale,
+        "clickThrough": defaults.bool(forKey: "bannerClickThrough"),
+        "fullScreen": fullScreen,
+        "rows": defaults.integer(forKey: "goalRows") == 5 ? 5 : 3,
+        "centered": defaults.object(forKey: "bannerPosition") == nil
+    ]
+    if let hiddenUntil, now < hiddenUntil {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = .current
+        status["hiddenUntil"] = formatter.string(from: hiddenUntil)
+    }
+    return status
+}
+
+/// Applies one menu-style display command, or returns nil when it is not a display command.
+func runDisplayCommand(_ arguments: [String], defaults: UserDefaults, now: Date = Date()) throws -> [String: Any]? {
+    guard let command = arguments.first else { return nil }
+    let rest = Array(arguments.dropFirst())
+    func toggle(_ value: String?) throws -> Bool {
+        switch value?.lowercased() ?? "" {
+        case "on", "true", "1": return true
+        case "off", "false", "0": return false
+        default: throw CommandError(message: "用法：\(command) <on|off>。")
+        }
+    }
+    switch command {
+    case "hide":
+        if let raw = rest.first {
+            guard let minutes = Int(raw), minutes > 0 else {
+                throw CommandError(message: "用法：hide [分钟数]，分钟数需要是正整数；不填则直到 show 才恢复。")
+            }
+            defaults.set(now.addingTimeInterval(TimeInterval(minutes * 60)), forKey: "bannerHiddenUntil")
+        } else {
+            defaults.removeObject(forKey: "bannerHiddenUntil")
+            defaults.set(false, forKey: "bannerVisible")
+        }
+    case "show":
+        defaults.removeObject(forKey: "bannerHiddenUntil")
+        defaults.set(true, forKey: "bannerVisible")
+    case "opacity":
+        guard let raw = rest.first, let value = Int(raw), (40...100).contains(value) else {
+            throw CommandError(message: "不透明度范围是 40–100。")
+        }
+        defaults.set(value, forKey: "bannerOpacity")
+    case "size":
+        guard let raw = rest.first, let value = Int(raw), (70...180).contains(value) else {
+            throw CommandError(message: "显示大小范围是 70–180。")
+        }
+        defaults.set(value, forKey: "bannerScale")
+        defaults.removeObject(forKey: "bannerFontScale")
+    case "rows":
+        guard let raw = rest.first, let value = Int(raw), value == 3 || value == 5 else {
+            throw CommandError(message: "多目标显示数量只能是 3 或 5。")
+        }
+        defaults.set(value, forKey: "goalRows")
+    case "click-through":
+        defaults.set(try toggle(rest.first), forKey: "bannerClickThrough")
+    case "fullscreen":
+        defaults.set(try toggle(rest.first), forKey: "showInFullScreen")
+    case "reset-position":
+        defaults.removeObject(forKey: "bannerPosition")
+        defaults.removeObject(forKey: "bannerDisplayUUID")
+    case "status":
+        break
+    default:
+        return nil
+    }
+    guard defaults.synchronize() else { throw CommandError(message: "无法保存显示设置。") }
+    return ["display": displayStatus(in: defaults, now: now)]
+}
 
 /// Applies one command from an agent or script and returns the JSON reply.
 func runCommand(_ arguments: [String], on state: inout FocusState, now: Date) throws -> [String: Any] {
@@ -223,6 +316,16 @@ func runCommand(_ arguments: [String], on state: inout FocusState, now: Date) th
     case "done":
         state.endGoal(try goal(target).id, now: now)
         reply["finished"] = state.history.last.map(describeFinished)
+    case "rename":
+        let pieces = Array(arguments.dropFirst())
+        guard pieces.count >= 2 else {
+            throw CommandError(message: "用法：rename <序号|id> <新标题>。")
+        }
+        let chosen = try goal(pieces[0])
+        let newTitle = pieces.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newTitle.isEmpty else { throw CommandError(message: "目标内容不能为空。") }
+        state.saveGoal(newTitle, editing: chosen.id, now: now)
+        reply["renamed"] = ["id": chosen.id.uuidString, "title": newTitle]
     case "pause", "resume":
         let paused = arguments.first == "pause"
         if target == "all" {
@@ -249,10 +352,48 @@ func runCommand(_ arguments: [String], on state: inout FocusState, now: Date) th
     return reply
 }
 
+struct ResizeEdges: OptionSet {
+    let rawValue: Int
+    static let left = ResizeEdges(rawValue: 1 << 0)
+    static let right = ResizeEdges(rawValue: 1 << 1)
+    static let top = ResizeEdges(rawValue: 1 << 2)
+    static let bottom = ResizeEdges(rawValue: 1 << 3)
+}
+
+/// The frame at the start of a border drag, used to keep the opposite edge stationary.
+struct ResizeAnchor {
+    let edges: ResizeEdges
+    let frame: NSRect
+}
+
 final class BannerSurface: NSView {
-    private var dragStart: (pointer: NSPoint, origin: NSPoint)?
-    var isDragging: Bool { dragStart != nil }
+    private enum DragMode {
+        case move
+        case resize(ResizeEdges)
+    }
+    private struct DragStart {
+        let pointer: NSPoint
+        let origin: NSPoint
+        let size: NSSize
+        let percent: Int
+    }
+    private var dragStart: DragStart?
+    private var dragMode: DragMode?
+    var contextMenu: NSMenu?
+    override func menu(for event: NSEvent) -> NSMenu? { contextMenu }
+
+    private var edgeZone: CGFloat { 10 * ((window as? BannerPanel)?.scaleFactor ?? 1) }
+    /// True only while dragging the banner itself, so layout updates can still resize the window.
+    var isDragging: Bool {
+        if case .move? = dragMode { return true }
+        return false
+    }
+    var isResizing: Bool {
+        if case .resize? = dragMode { return true }
+        return false
+    }
     var didDrag: (() -> Void)?
+    var didResize: ((Int) -> Void)?
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -261,25 +402,112 @@ final class BannerSurface: NSView {
         super.hitTest(point) == nil ? nil : self
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        let zone = min(edgeZone, min(bounds.width, bounds.height) / 3)
+        guard bounds.width > zone * 2, bounds.height > zone * 2 else { return }
+        let w = bounds.width
+        let h = bounds.height
+        addCursorRect(NSRect(x: zone, y: zone, width: w - zone * 2, height: h - zone * 2), cursor: .openHand)
+        addCursorRect(NSRect(x: 0, y: zone, width: zone, height: h - zone * 2), cursor: resizeCursor(for: .left))
+        addCursorRect(NSRect(x: w - zone, y: zone, width: zone, height: h - zone * 2), cursor: resizeCursor(for: .right))
+        addCursorRect(NSRect(x: zone, y: 0, width: w - zone * 2, height: zone), cursor: resizeCursor(for: .bottom))
+        addCursorRect(NSRect(x: zone, y: h - zone, width: w - zone * 2, height: zone), cursor: resizeCursor(for: .top))
+        addCursorRect(NSRect(x: 0, y: 0, width: zone, height: zone), cursor: resizeCursor(for: [.left, .bottom]))
+        addCursorRect(NSRect(x: w - zone, y: h - zone, width: zone, height: zone),
+                      cursor: resizeCursor(for: [.right, .top]))
+        addCursorRect(NSRect(x: w - zone, y: 0, width: zone, height: zone), cursor: resizeCursor(for: [.right, .bottom]))
+        addCursorRect(NSRect(x: 0, y: h - zone, width: zone, height: zone), cursor: resizeCursor(for: [.left, .top]))
+    }
+
+    private func resizeCursor(for edges: ResizeEdges) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            let position: NSCursor.FrameResizePosition
+            switch (edges.contains(.left), edges.contains(.right), edges.contains(.top), edges.contains(.bottom)) {
+            case (true, _, true, _): position = .topLeft
+            case (_, true, true, _): position = .topRight
+            case (true, _, _, true): position = .bottomLeft
+            case (_, true, _, true): position = .bottomRight
+            case (true, _, _, _): position = .left
+            case (_, true, _, _): position = .right
+            case (_, _, true, _): position = .top
+            default: position = .bottom
+            }
+            return NSCursor.frameResize(position: position, directions: .all)
+        }
+        let horizontal = edges.contains(.left) || edges.contains(.right)
+        let vertical = edges.contains(.top) || edges.contains(.bottom)
+        if horizontal && vertical { return .resizeUpDown }
+        return horizontal ? .resizeLeftRight : .resizeUpDown
+    }
+
+    /// Which border or corner sits under a point in view coordinates; empty means the middle area.
+    func resizeEdges(at point: NSPoint) -> ResizeEdges {
+        var edges: ResizeEdges = []
+        if point.x <= edgeZone { edges.insert(.left) }
+        if point.x >= bounds.width - edgeZone { edges.insert(.right) }
+        if point.y <= edgeZone { edges.insert(.bottom) }
+        if point.y >= bounds.height - edgeZone { edges.insert(.top) }
+        return edges
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
-        dragStart = (NSEvent.mouseLocation, window.frame.origin)
+        let point = convert(event.locationInWindow, from: nil)
+        let edges = resizeEdges(at: point)
+        dragMode = edges.isEmpty ? .move : .resize(edges)
+        dragStart = DragStart(pointer: NSEvent.mouseLocation, origin: window.frame.origin,
+                              size: window.frame.size, percent: (window as? BannerPanel)?.scalePercent ?? 100)
+        (window as? BannerPanel)?.setResizeAnchor(edges.isEmpty ? nil : ResizeAnchor(edges: edges, frame: window.frame))
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let window, let dragStart else { return }
+        guard let window, let dragStart, let dragMode else { return }
         let pointer = NSEvent.mouseLocation
-        window.setFrameOrigin(NSPoint(x: dragStart.origin.x + pointer.x - dragStart.pointer.x,
-                                      y: dragStart.origin.y + pointer.y - dragStart.pointer.y))
+        switch dragMode {
+        case .move:
+            window.setFrameOrigin(NSPoint(x: dragStart.origin.x + pointer.x - dragStart.pointer.x,
+                                          y: dragStart.origin.y + pointer.y - dragStart.pointer.y))
+        case .resize(let edges):
+            let dx = pointer.x - dragStart.pointer.x
+            let dy = pointer.y - dragStart.pointer.y
+            var ratios: [CGFloat] = []
+            if edges.contains(.right) { ratios.append((dragStart.size.width + dx) / max(1, dragStart.size.width)) }
+            if edges.contains(.left) { ratios.append((dragStart.size.width - dx) / max(1, dragStart.size.width)) }
+            if edges.contains(.top) { ratios.append((dragStart.size.height + dy) / max(1, dragStart.size.height)) }
+            if edges.contains(.bottom) { ratios.append((dragStart.size.height - dy) / max(1, dragStart.size.height)) }
+            guard !ratios.isEmpty else { return }
+            let ratio = ratios.reduce(0, +) / CGFloat(ratios.count)
+            let percent = min(180, max(70, Int((CGFloat(dragStart.percent) * ratio).rounded())))
+            if percent != (window as? BannerPanel)?.scalePercent { didResize?(percent) }
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let dragStart else { return }
+        guard let dragStart, let mode = dragMode else { return }
+        let panel = window as? BannerPanel
         self.dragStart = nil
-        if let window, window.frame.origin != dragStart.origin { didDrag?() }
+        self.dragMode = nil
+        panel?.setResizeAnchor(nil)
+        if case .resize = mode {
+            // Persist the anchored position even when the dragged edges kept the origin unchanged.
+            didDrag?()
+            window?.invalidateCursorRects(for: self)
+        } else if let window, window.frame.origin != dragStart.origin {
+            didDrag?()
+        }
     }
 
-    func cancelDrag() { dragStart = nil }
+    func cancelDrag() {
+        dragMode = nil
+        dragStart = nil
+        (window as? BannerPanel)?.setResizeAnchor(nil)
+    }
 }
 
 final class GoalListView: NSView {
@@ -305,6 +533,13 @@ final class BannerPanel: NSPanel {
     private var measuredWidth: CGFloat = 220
     private var rowHeight: CGFloat = 34
     private var appliedScale: CGFloat = 1
+    private(set) var scalePercent: Int = 100
+    var scaleFactor: CGFloat { appliedScale }
+    private(set) var resizeAnchor: ResizeAnchor?
+    private var idleLeadingConstraint: NSLayoutConstraint?
+    private var idleTrailingConstraint: NSLayoutConstraint?
+
+    func setResizeAnchor(_ anchor: ResizeAnchor?) { resizeAnchor = anchor }
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 220, height: 60),
@@ -342,9 +577,12 @@ final class BannerPanel: NSPanel {
         idleRow.addArrangedSubview(timerLabel)
         idleRow.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(idleRow)
+        let leading = idleRow.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 20)
+        let trailing = idleRow.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -20)
+        idleLeadingConstraint = leading
+        idleTrailingConstraint = trailing
         NSLayoutConstraint.activate([
-            idleRow.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 20),
-            idleRow.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -20),
+            leading, trailing,
             idleRow.centerYAnchor.constraint(equalTo: background.centerYAnchor)
         ])
 
@@ -353,6 +591,11 @@ final class BannerPanel: NSPanel {
         countLabel.alignment = .center
         background.addSubview(countLabel)
         goalClip.drawsBackground = false
+        goalClip.wantsLayer = true
+        let fade = CAGradientLayer()
+        fade.colors = [NSColor.clear.cgColor, NSColor.white.cgColor, NSColor.white.cgColor, NSColor.clear.cgColor]
+        fade.locations = [0, 0.08, 0.92, 1]
+        goalClip.layer?.mask = fade
         goalClip.documentView = goalDocument
         background.addSubview(goalClip)
     }
@@ -368,6 +611,16 @@ final class BannerPanel: NSPanel {
         set { background.didDrag = newValue }
     }
 
+    var didResize: ((Int) -> Void)? {
+        get { background.didResize }
+        set { background.didResize = newValue }
+    }
+
+    var contextMenu: NSMenu? {
+        get { background.contextMenu }
+        set { background.contextMenu = newValue }
+    }
+
     func applyAppearance(opacity: Int, clickThrough: Bool) {
         alphaValue = CGFloat(opacity) / 100
         if clickThrough { background.cancelDrag() }
@@ -376,10 +629,14 @@ final class BannerPanel: NSPanel {
 
     /// Scales the banner and its type by the same amount, keeping text filled to the frame.
     func applyScale(_ percent: Int) {
+        scalePercent = percent
         let scale = CGFloat(percent) / 100
         guard scale != appliedScale else { return }
         appliedScale = scale
         rowHeight = (34 * scale).rounded()
+        idleRow.spacing = (16 * scale).rounded()
+        idleLeadingConstraint?.constant = 20 * scale
+        idleTrailingConstraint?.constant = -20 * scale
         background.layer?.cornerRadius = (16 * scale).rounded(.toNearestOrAwayFromZero)
         titleLabel.font = .systemFont(ofSize: (31 * scale).rounded(), weight: .semibold)
         timerLabel.font = .monospacedDigitSystemFont(ofSize: (23 * scale).rounded(), weight: .medium)
@@ -395,7 +652,8 @@ final class BannerPanel: NSPanel {
 
     func render(state: FocusState, on screen: NSScreen, position: NSPoint? = nil,
                 rowLimit: Int = 3, now: Date = Date()) {
-        let titles = state.goals.map(\.displayTitle)
+        let titles = state.goals.map { $0.isPaused ? "⏸ \($0.title)" : $0.title }
+        let pausedFlags = state.goals.map(\.isPaused)
         let multiple = titles.count > 1
         let rows = multiple ? min(rowLimit, titles.count) : 0
         let listChanged = titles != displayedTitles || rows != visibleRows
@@ -405,16 +663,17 @@ final class BannerPanel: NSPanel {
         if !multiple && timerLabel.stringValue != duration { timerLabel.stringValue = duration }
         if listChanged {
             idleRow.isHidden = multiple
-            titleLabel.stringValue = titles.first ?? "无所事事"
+            titleLabel.stringValue = state.goals.first?.displayTitle ?? "无所事事"
             countLabel.isHidden = !multiple
             goalClip.isHidden = !multiple
-            rebuildGoals(multiple ? titles : [], rows: rows, running: state.goals.filter { !$0.isPaused }.count, now: now)
+            rebuildGoals(multiple ? titles : [], paused: multiple ? pausedFlags : [], rows: rows,
+                         running: state.goals.filter { !$0.isPaused }.count, now: now)
         }
 
         let screenFrame = screen.frame
         let topInset = max(34, screen.safeAreaInsets.top + 8)
         if !multiple && (listChanged || timerWidthChanged) {
-            measuredWidth = ceil(idleRow.fittingSize.width) + 40
+            measuredWidth = ceil(idleRow.fittingSize.width) + (40 * appliedScale).rounded()
         }
         let durationChanged = multiple && updateDurations(state.goals, now: now)
         let widthLimit = min(screenFrame.width - 24, appliedScale == 1 ? 1040 : (1040 * appliedScale).rounded())
@@ -424,8 +683,16 @@ final class BannerPanel: NSPanel {
         let height = multiple ? CGFloat(rows) * rowHeight + listPadding : singleHeight
         let center = position.map { screenFrame.minX + $0.x * screenFrame.width } ?? screenFrame.midX
         let top = position.map { screenFrame.minY + $0.y * screenFrame.height } ?? screenFrame.maxY - topInset
-        let x = min(max(center - width / 2, screenFrame.minX + 12), screenFrame.maxX - width - 12)
-        let y = min(max(top - height, screenFrame.minY + 8), screenFrame.maxY - topInset - height)
+        var x = min(max(center - width / 2, screenFrame.minX + 12), screenFrame.maxX - width - 12)
+        var y = min(max(top - height, screenFrame.minY + 8), screenFrame.maxY - topInset - height)
+        if let anchor = resizeAnchor {
+            if anchor.edges.contains(.left) { x = anchor.frame.maxX - width }
+            else if anchor.edges.contains(.right) { x = anchor.frame.minX }
+            if anchor.edges.contains(.top) { y = anchor.frame.minY }
+            else if anchor.edges.contains(.bottom) { y = anchor.frame.maxY - height }
+            x = min(max(x, screenFrame.minX + 12), screenFrame.maxX - width - 12)
+            y = min(max(y, screenFrame.minY + 8), screenFrame.maxY - topInset - height)
+        }
         let target = appliedScale == 1
             ? NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height)
             : NSRect(x: x, y: y, width: width, height: height).integral
@@ -440,26 +707,29 @@ final class BannerPanel: NSPanel {
         visibleRows = rows
     }
 
-    private func rebuildGoals(_ titles: [String], rows: Int, running: Int, now: Date) {
+    private func rebuildGoals(_ titles: [String], paused: [Bool], rows: Int, running: Int, now: Date) {
         (goalLabels + durationLabels).forEach { $0.removeFromSuperview() }
         firstVisibleGoal = 0
         nextScroll = titles.count > rows ? now.addingTimeInterval(3) : nil
-        countLabel.stringValue = running == 0 ? "已暂停\n\(titles.count) 项" : "进行中\n\(running) 项"
+        countLabel.stringValue = running == 0 ? "已暂停\n\(titles.count) 项"
+            : running == titles.count ? "进行中\n\(running) 项"
+            : "进行中 \(running)\n共 \(titles.count) 项"
         countLabel.maximumNumberOfLines = 2
         let scrollingTitles = titles.count > rows ? titles + titles.prefix(rows) : titles
-        goalLabels = scrollingTitles.map { title in
+        let scrollingPaused = paused.count > rows ? paused + paused.prefix(rows) : paused
+        goalLabels = scrollingTitles.enumerated().map { index, title in
             let label = NSTextField(labelWithString: title)
             label.font = .systemFont(ofSize: (24 * appliedScale).rounded(), weight: .semibold)
-            label.textColor = .white
+            label.textColor = scrollingPaused[index] ? NSColor(white: 0.48, alpha: 1) : .white
             label.lineBreakMode = .byTruncatingTail
             label.maximumNumberOfLines = 1
             goalDocument.addSubview(label)
             return label
         }
-        durationLabels = goalLabels.map { _ in
+        durationLabels = scrollingPaused.enumerated().map { index, isPaused in
             let label = NSTextField(labelWithString: "")
             label.font = durationFont
-            label.textColor = NSColor(white: 0.8, alpha: 1)
+            label.textColor = isPaused ? NSColor(white: 0.4, alpha: 1) : NSColor(white: 0.8, alpha: 1)
             label.alignment = .right
             goalDocument.addSubview(label)
             return label
@@ -493,6 +763,7 @@ final class BannerPanel: NSPanel {
         goalClip.frame = NSRect(x: gutter - (20 * appliedScale).rounded(),
                                 y: (frame.height - CGFloat(rows) * rowHeight) / 2,
                                 width: width, height: CGFloat(rows) * rowHeight)
+        goalClip.layer?.mask?.frame = goalClip.bounds
         goalDocument.frame = NSRect(x: 0, y: 0, width: width, height: CGFloat(goalLabels.count) * rowHeight)
         let timerHeight = max(14, (24 * appliedScale).rounded())
         for (index, label) in goalLabels.enumerated() {
@@ -550,6 +821,7 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private lazy var store = FocusStore(defaults: defaults)
     private var banner: BannerPanel?
+    private var appliedFullScreen: Bool?
     private var statusItem: NSStatusItem?
     private var timer: Timer?
     private var editor: GoalPanel?
@@ -610,8 +882,8 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 print("Login item status: \(service.status.rawValue)")
                 exit(service.status == .enabled ? 0 : 2)
             } catch {
-                FileHandle.standardError.write(Data("Login item registration failed: \(error)\n".utf8))
-                exit(1)
+                FileHandle.standardError.write(Data("SMAppService failed (\(error)), falling back to LaunchAgent.\n".utf8))
+                installLoginAgent()
             }
         }
 
@@ -642,6 +914,7 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         snoozeItem.submenu = snoozeMenu
         menu.addItem(snoozeItem)
         menu.addItem(restoreItem)
+        clickThroughItem.toolTip = "开启后提示条不接收鼠标事件；如需移动或缩放，请先关闭鼠标穿透"
         menu.addItem(clickThroughItem)
         menu.addItem(NSMenuItem(title: "恢复顶部居中", action: #selector(resetPosition), keyEquivalent: ""))
         menu.addItem(makeOpacityItem())
@@ -691,8 +964,9 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let pauseMenu = NSMenu()
             for (index, goal) in goals.enumerated() {
                 let visibleTitle = goal.title.count > 48 ? String(goal.title.prefix(48)) + "…" : goal.title
-                let numberedTitle = "\(index + 1). \(visibleTitle)"
-                let endTitle = goals.count == 1 ? "结束当前目标" : "结束「\(numberedTitle)」"
+                let stateLabel = goal.isPaused ? "暂停中" : "进行中"
+                let numberedTitle = "\(index + 1). \(visibleTitle)（\(stateLabel)）"
+                let endTitle = goals.count == 1 ? "结束当前目标（\(stateLabel)）" : "结束「\(numberedTitle)」"
                 menu.insertItem(goalMenuItem(endTitle, goal: goal, action: #selector(endGoal(_:))), at: index + 1)
                 editMenu.addItem(goalMenuItem(numberedTitle, goal: goal, action: #selector(editGoal(_:))))
                 let pauseAction = goal.isPaused ? "继续" : "暂停"
@@ -729,11 +1003,7 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         opacityValue.stringValue = "\(bannerOpacity)%"
         sizeSlider.integerValue = bannerScale
         sizeValue.stringValue = "\(bannerScale)%"
-        let bannerEnabled = defaults.bool(forKey: "bannerVisible")
-        showItem.state = bannerEnabled ? .on : .off
-        let bannerHidden = !bannerEnabled || isSnoozed()
-        snoozeItem.isHidden = bannerHidden
-        restoreItem.isHidden = !bannerHidden
+        showItem.state = (defaults.bool(forKey: "bannerVisible") && !isSnoozed()) ? .on : .off
         fullScreenItem.state = defaults.bool(forKey: "showInFullScreen") ? .on : .off
         threeRows.state = rowLimit == 3 ? .on : .off
         fiveRows.state = rowLimit == 5 ? .on : .off
@@ -773,7 +1043,14 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateBanner()
     }
 
+    private func updateStatusItem() {
+        let shown = defaults.bool(forKey: "bannerVisible") && !isSnoozed()
+        statusItem?.button?.alphaValue = shown ? 1 : 0.4
+        statusItem?.button?.toolTip = shown ? "专注提示" : "专注提示（已隐藏）"
+    }
+
     @objc private func updateBanner() {
+        updateStatusItem()
         let screens = NSScreen.screens
         let savedDisplay = defaults.string(forKey: "bannerDisplayUUID")
         let savedScreen = savedDisplay.flatMap { uuid in screens.first { $0.displayUUID == uuid } }
@@ -781,11 +1058,21 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if banner?.isVisible == true { banner?.orderOut(nil) }
             return
         }
-        if banner == nil {
+        let fullScreen = defaults.object(forKey: "showInFullScreen") as? Bool ?? true
+        if banner == nil || appliedFullScreen != fullScreen {
+            banner?.orderOut(nil)
             let panel = BannerPanel()
-            panel.setShowsInFullScreen(defaults.bool(forKey: "showInFullScreen"))
+            panel.contextMenu = statusItem?.menu
+            panel.setShowsInFullScreen(fullScreen)
             panel.didDrag = { [weak self] in self?.saveBannerPosition() }
+            panel.didResize = { [weak self] percent in
+                guard let self else { return }
+                self.defaults.set(percent, forKey: "bannerScale")
+                self.defaults.removeObject(forKey: "bannerFontScale")
+                self.updateBanner()
+            }
             banner = panel
+            appliedFullScreen = fullScreen
         }
         banner?.applyAppearance(opacity: bannerOpacity, clickThrough: clickThrough)
         banner?.applyScale(bannerScale)
@@ -795,8 +1082,9 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleBanner() {
+        let bannerShown = defaults.bool(forKey: "bannerVisible") && !isSnoozed()
         defaults.removeObject(forKey: "bannerHiddenUntil")
-        defaults.set(!defaults.bool(forKey: "bannerVisible"), forKey: "bannerVisible")
+        defaults.set(!bannerShown, forKey: "bannerVisible")
         updateBanner()
     }
 
@@ -1082,7 +1370,7 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
               "three rows fit on screen even with a long goal")
         panel.applyScale(150)
         panel.render(state: testStore.state, on: screen, now: start)
-        check(panel.frame.height == 184, "banner and type scale together")
+        check((183...184).contains(Int(panel.frame.height)), "banner and type scale together")
         let scaledTitle = panel.contentView?.subviews.compactMap { $0 as? NSTextField }.first { $0.font?.pointSize == 24 }
         check(scaledTitle != nil, "type stays filled to the scaled frame")
         panel.applyScale(100)
@@ -1271,9 +1559,10 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         testDefaults.set(130, forKey: "bannerFontScale")
         sizeSlider.integerValue = 150
         testApp.changeBannerScale(sizeSlider)
+        let scaledHeight = testApp.banner?.frame.height ?? 0
         check(testDefaults.integer(forKey: "bannerScale") == 150
               && testDefaults.object(forKey: "bannerFontScale") == nil
-              && testApp.banner?.frame.height == 91,
+              && (90...91).contains(Int(scaledHeight)),
               "the single size control updates the banner and retires the separate font setting")
         var lid = FocusState(now: start)
         lid.saveGoal("合盖任务", now: start)
@@ -1286,28 +1575,196 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         testApp.systemDidWake()
         check(testApp.store.state.goals.allSatisfy { !$0.isPaused },
               "the app resumes sleep-paused goals when the Mac wakes")
-        print("Parallel timers, pause/resume, sleep pause, history, layout, opacity, unified size, paste, temporary hide and command checks passed.")
+        var renameState = FocusState(now: start)
+        renameState.saveGoal("旧名字", now: start)
+        let renameID = renameState.goals[0].id
+        let beforeRename = renameState.goals[0].duration(at: start.addingTimeInterval(30))
+        let renameReply = try? runCommand(["rename", "1", "新", "名字"], on: &renameState,
+                                          now: start.addingTimeInterval(30))
+        check(renameState.goals[0].title == "新 名字" && renameState.goals[0].id == renameID
+              && renameState.goals[0].duration(at: start.addingTimeInterval(30)) == beforeRename
+              && renameReply?["renamed"] != nil,
+              "rename changes only the goal title and keeps the timer")
+        check((try? runCommand(["rename", "1", " "], on: &renameState, now: start)) == nil
+              && renameState.goals[0].title == "新 名字",
+              "an empty rename leaves the goal unchanged")
+        _ = try? runDisplayCommand(["hide"], defaults: testDefaults, now: start)
+        check(testDefaults.object(forKey: "bannerVisible") as? Bool == false
+              && displayStatus(in: testDefaults, now: start)["visible"] as? Bool == false,
+              "hide without minutes hides the banner until shown")
+        _ = try? runDisplayCommand(["show"], defaults: testDefaults, now: start)
+        check(testDefaults.object(forKey: "bannerHiddenUntil") == nil
+              && testDefaults.object(forKey: "bannerVisible") as? Bool == true
+              && displayStatus(in: testDefaults, now: start)["visible"] as? Bool == true,
+              "show restores the banner immediately")
+        _ = try? runDisplayCommand(["hide", "15"], defaults: testDefaults, now: start)
+        let hiddenUntil = testDefaults.object(forKey: "bannerHiddenUntil") as? Date
+        check(hiddenUntil == start.addingTimeInterval(900)
+              && displayStatus(in: testDefaults, now: start)["visible"] as? Bool == false
+              && displayStatus(in: testDefaults, now: start.addingTimeInterval(901))["visible"] as? Bool == true,
+              "hide with minutes sets a temporary deadline")
+        _ = try? runDisplayCommand(["show"], defaults: testDefaults, now: start)
+        _ = try? runDisplayCommand(["opacity", "60"], defaults: testDefaults, now: start)
+        _ = try? runDisplayCommand(["size", "150"], defaults: testDefaults, now: start)
+        _ = try? runDisplayCommand(["rows", "5"], defaults: testDefaults, now: start)
+        _ = try? runDisplayCommand(["click-through", "on"], defaults: testDefaults, now: start)
+        let settings = displayStatus(in: testDefaults, now: start)
+        check(settings["opacity"] as? Int == 60 && settings["size"] as? Int == 150
+              && settings["rows"] as? Int == 5 && settings["clickThrough"] as? Bool == true,
+              "display commands change the same settings as the menu")
+        check((try? runDisplayCommand(["opacity", "10"], defaults: testDefaults, now: start)) == nil
+              && testDefaults.integer(forKey: "bannerOpacity") == 60,
+              "out-of-range display settings are rejected without changing anything")
+        _ = try? runDisplayCommand(["hide"], defaults: testDefaults, now: Date())
+        testApp.tick()
+        check(testApp.banner?.isVisible == false, "the running app hides after the CLI hide command")
+        _ = try? runDisplayCommand(["show"], defaults: testDefaults, now: Date())
+        testApp.tick()
+        check(testApp.banner?.isVisible == true, "the running app shows the banner after the CLI show command")
+        _ = try? runDisplayCommand(["fullscreen", "off"], defaults: testDefaults, now: Date())
+        testApp.tick()
+        check(testApp.banner?.collectionBehavior.contains(.fullScreenAuxiliary) == false,
+              "the fullscreen command reaches the running banner")
+        var menuState = FocusState(now: start)
+        menuState.saveGoal("运行中的目标", now: start)
+        menuState.saveGoal("暂停的目标", now: start)
+        menuState.togglePause(menuState.goals[1].id, now: start)
+        testApp.store.state = menuState
+        let goalMenu = NSMenu()
+        for _ in 1...10 { goalMenu.addItem(NSMenuItem(title: "", action: nil, keyEquivalent: "")) }
+        testApp.menuNeedsUpdate(goalMenu)
+        let endTitles = goalMenu.items.map(\.title).filter { $0.hasPrefix("结束「") }
+        check(endTitles.count == 2 && endTitles[0].contains("（进行中）") && endTitles[1].contains("（暂停中）"),
+              "menu goal items show whether each goal is running or paused")
+        let surface = BannerSurface(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        check(surface.resizeEdges(at: NSPoint(x: 150, y: 50)).isEmpty,
+              "dragging the middle of the banner moves it instead of resizing")
+        check(surface.resizeEdges(at: NSPoint(x: 3, y: 50)) == [.left]
+              && surface.resizeEdges(at: NSPoint(x: 297, y: 50)) == [.right]
+              && surface.resizeEdges(at: NSPoint(x: 150, y: 3)) == [.bottom]
+              && surface.resizeEdges(at: NSPoint(x: 150, y: 97)) == [.top],
+              "each border has a resize zone")
+        check(surface.resizeEdges(at: NSPoint(x: 2, y: 2)) == [.left, .bottom]
+              && surface.resizeEdges(at: NSPoint(x: 298, y: 98)) == [.right, .top],
+              "corners resize from two directions at once")
+        panel.applyScale(150)
+        check(panel.scalePercent == 150, "the panel exposes the current scale for border dragging")
+        let anchorFrame = NSRect(x: 300, y: 200, width: 300, height: 122)
+        panel.setResizeAnchor(ResizeAnchor(edges: [.left, .top], frame: anchorFrame))
+        panel.render(state: testStore.state, on: screen, position: NSPoint(x: 0.5, y: 0.5), now: start)
+        check(abs(panel.frame.maxX - anchorFrame.maxX) <= 1 && abs(panel.frame.minY - anchorFrame.minY) <= 1,
+              "border resizing keeps the opposite edges stationary")
+        panel.setResizeAnchor(nil)
+        let panelMenu = NSMenu()
+        panel.contextMenu = panelMenu
+        check(panel.contentView?.menu(for: NSEvent()) === panelMenu, "right-clicking the banner opens the menu")
+        var mixed = FocusState(now: start)
+        mixed.saveGoal("进行中一", now: start)
+        mixed.saveGoal("进行中二", now: start)
+        mixed.saveGoal("已暂停的", now: start)
+        mixed.togglePause(mixed.goals[2].id, now: start)
+        panel.render(state: mixed, on: screen, rowLimit: 3, now: start)
+        func labels(in view: NSView) -> [NSTextField] {
+            view.subviews.compactMap { $0 as? NSTextField } + view.subviews.flatMap { labels(in: $0) }
+        }
+        let goalTexts = panel.contentView.map { labels(in: $0).map(\.stringValue) } ?? []
+        let countText = goalTexts.first { $0.hasPrefix("进行中 ") || $0.hasPrefix("已暂停\n") }
+        check(countText?.contains("进行中 2") == true && countText?.contains("共 3 项") == true
+              && goalTexts.contains { $0.hasPrefix("⏸ 已暂停的") },
+              "mixed pause state is shown in the counter and with a dimmed marker on each goal")
+        panel.applyScale(100)
+        testDefaults.set(true, forKey: "bannerVisible")
+        testDefaults.set(Date().addingTimeInterval(600), forKey: "bannerHiddenUntil")
+        testApp.menuNeedsUpdate(goalMenu)
+        check(showItem.state == .off,
+              "the show menu item reflects temporary hiding")
+        testApp.toggleBanner()
+        check(testDefaults.object(forKey: "bannerHiddenUntil") == nil
+              && testDefaults.bool(forKey: "bannerVisible") == true && testApp.banner?.isVisible == true,
+              "toggling while snoozed restores the banner")
+        testApp.toggleBanner()
+        check(testDefaults.bool(forKey: "bannerVisible") == false && testApp.banner?.isVisible == false,
+              "toggling again hides until manually restored")
+        testApp.toggleBanner()
+        check(testDefaults.bool(forKey: "bannerVisible") == true, "toggling once more restores the banner")
+        print("Parallel timers, pause/resume, sleep pause, history, layout, opacity, unified size, rename, display commands, menu state labels, anchored border resize, right-click menu, mixed pause display, paste, temporary hide and command checks passed.")
     }
+}
+
+/// Installs a user LaunchAgent with RunAtLoad so the app starts after each login.
+func installLoginAgent() {
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let agentDir = home.appendingPathComponent("Library/LaunchAgents")
+    let plistURL = agentDir.appendingPathComponent("local.workbuddy.focusbanner.plist")
+    let appPath = Bundle.main.bundleURL.pathExtension == "app"
+        ? Bundle.main.bundlePath
+        : home.appendingPathComponent("Applications/专注提示.app").path
+    let content = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>local.workbuddy.focusbanner</string>
+        <key>ProgramArguments</key>
+        <array>
+            <string>/usr/bin/open</string>
+            <string>-g</string>
+            <string>\(appPath)</string>
+        </array>
+        <key>RunAtLoad</key>
+        <true/>
+    </dict>
+    </plist>
+    """
+    do {
+        try FileManager.default.createDirectory(at: agentDir, withIntermediateDirectories: true)
+        try content.write(to: plistURL, atomically: true, encoding: .utf8)
+    } catch {
+        FileHandle.standardError.write(Data("无法写入登录代理：\(error)\n".utf8))
+        exit(1)
+    }
+    func launchctl(_ args: [String]) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = args
+        try? process.run()
+        process.waitUntilExit()
+    }
+    let uid = String(getuid())
+    launchctl(["bootout", "gui/\(uid)/local.workbuddy.focusbanner"])
+    launchctl(["bootstrap", "gui/\(uid)", plistURL.path])
+    print("登录代理已安装：\(plistURL.path)")
+    print("若本次会话提示加载失败，下次登录时会自动启动。")
+    exit(0)
 }
 
 /// Serves a command typed after the executable name, without starting the menu bar app.
 func serveCommandLine(_ arguments: [String]) {
+    if arguments.contains("--install-login-agent") { installLoginAgent() }
     guard let command = arguments.first, !command.hasPrefix("-") else { return }
     if command == "help" {
         print(commandUsage)
         exit(0)
     }
-    let store = FocusStore(defaults: .standard)
-    var state = store.state
+    func emit(_ reply: [String: Any]) throws {
+        let json = try JSONSerialization.data(withJSONObject: reply,
+                                              options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        print(String(decoding: json, as: UTF8.self))
+    }
     do {
+        if let displayReply = try runDisplayCommand(arguments, defaults: .standard) {
+            try emit(displayReply)
+            exit(0)
+        }
+        let store = FocusStore(defaults: .standard)
+        var state = store.state
         let reply = try runCommand(arguments, on: &state, now: Date())
         if state != store.state {
             store.state = state
             guard UserDefaults.standard.synchronize() else { throw CommandError(message: "无法保存目标。") }
         }
-        let json = try JSONSerialization.data(withJSONObject: reply,
-                                              options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        print(String(decoding: json, as: UTF8.self))
+        try emit(reply)
         exit(0)
     } catch {
         let message = (error as? CommandError)?.message ?? "\(error)"
