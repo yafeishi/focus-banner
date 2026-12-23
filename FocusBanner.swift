@@ -712,17 +712,27 @@ final class BannerPanel: NSPanel {
         let singleHeight: CGFloat = appliedScale == 1 ? 60 : max(36, (60 * appliedScale).rounded())
         let listPadding: CGFloat = appliedScale == 1 ? 20 : max(12, (20 * appliedScale).rounded())
         let height = multiple ? CGFloat(rows) * rowHeight + listPadding : singleHeight
+        // Allow parking the banner partly off-screen (e.g. only a third visible at the right edge),
+        // while always keeping a grip-sized strip reachable and the menu bar item as a fallback.
+        let minVisibleWidth = min(80, width * 0.25)
+        let minVisibleHeight = min(36, height * 0.35)
+        func clampX(_ raw: CGFloat) -> CGFloat {
+            min(max(raw, screenFrame.minX + minVisibleWidth - width), screenFrame.maxX - minVisibleWidth)
+        }
+        func clampY(_ raw: CGFloat) -> CGFloat {
+            min(max(raw, screenFrame.minY + minVisibleHeight - height), screenFrame.maxY - topInset - height)
+        }
         let center = position.map { screenFrame.minX + $0.x * screenFrame.width } ?? screenFrame.midX
         let top = position.map { screenFrame.minY + $0.y * screenFrame.height } ?? screenFrame.maxY - topInset
-        var x = min(max(center - width / 2, screenFrame.minX + 12), screenFrame.maxX - width - 12)
-        var y = min(max(top - height, screenFrame.minY + 8), screenFrame.maxY - topInset - height)
+        var x = clampX(center - width / 2)
+        var y = clampY(top - height)
         if let anchor = resizeAnchor {
             if anchor.edges.contains(.left) { x = anchor.frame.maxX - width }
             else if anchor.edges.contains(.right) { x = anchor.frame.minX }
             if anchor.edges.contains(.top) { y = anchor.frame.minY }
             else if anchor.edges.contains(.bottom) { y = anchor.frame.maxY - height }
-            x = min(max(x, screenFrame.minX + 12), screenFrame.maxX - width - 12)
-            y = min(max(y, screenFrame.minY + 8), screenFrame.maxY - topInset - height)
+            x = clampX(x)
+            y = clampY(y)
         }
         let target = appliedScale == 1
             ? NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height)
@@ -1575,6 +1585,17 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         testApp.resetPosition()
         check(testApp.position == nil && testDefaults.string(forKey: "bannerDisplayUUID") == nil,
               "reset clears both saved display and position")
+        let grip = min(80, panel.frame.width * 0.25)
+        let parkRight = NSPoint(x: 1.2, y: 0.95)
+        panel.render(state: testStore.state, on: screen, position: parkRight, now: start)
+        let visibleRight = screen.frame.maxX - panel.frame.minX
+        check(panel.frame.maxX > screen.frame.maxX && abs(visibleRight - grip) <= 1,
+              "the banner can be parked mostly off the right edge with a reachable strip left on screen")
+        let parkLeft = NSPoint(x: -0.2, y: 0.95)
+        panel.render(state: testStore.state, on: screen, position: parkLeft, now: start)
+        check(panel.frame.minX < screen.frame.minX && abs((panel.frame.maxX - screen.frame.minX) - grip) <= 1,
+              "the banner can also be parked mostly off the left edge")
+        panel.render(state: testStore.state, on: screen, now: start)
         testApp.banner?.orderOut(nil)
 
         var scripted = FocusState(now: start)
