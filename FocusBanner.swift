@@ -24,8 +24,11 @@ struct FocusGoal: Codable, Equatable {
     var pausedTime: TimeInterval?
     /// Set when the goal was paused because the Mac went to sleep, so waking resumes only these goals.
     var pausedBySleep: Bool?
+    /// When true the goal keeps running (or staying paused) but is omitted from the banner.
+    var hiddenOnBanner: Bool?
 
     var isPaused: Bool { pausedAt != nil }
+    var isHiddenOnBanner: Bool { hiddenOnBanner == true }
     var displayTitle: String { isPaused ? "已暂停 · \(title)" : title }
 
     func seconds(at now: Date) -> TimeInterval {
@@ -89,6 +92,15 @@ struct FocusState: Codable, Equatable {
         for index in goals.indices where goals[index].isPaused != paused {
             goals[index].togglePause(at: now)
         }
+    }
+
+    mutating func setHidden(_ id: UUID, _ hidden: Bool) {
+        guard let index = goals.firstIndex(where: { $0.id == id }) else { return }
+        goals[index].hiddenOnBanner = hidden ? true : nil
+    }
+
+    mutating func setAllHidden(_ hidden: Bool) {
+        for index in goals.indices { goals[index].hiddenOnBanner = hidden ? true : nil }
     }
 
     /// Pauses every running goal when the Mac goes to sleep, such as when the lid is closed.
@@ -180,6 +192,8 @@ let commandUsage = """
       FocusBanner rename <序号|id> <新标题>  修改目标标题，保留原计时
       FocusBanner pause <序号|id|all>    暂停计时
       FocusBanner resume <序号|id|all>   继续计时
+      FocusBanner hide-goal <序号|id|all>  从提示条隐藏指定目标（不影响计时）
+      FocusBanner show-goal <序号|id|all>  在提示条恢复显示指定目标
       FocusBanner history [条数]         查看已完成记录，可只取最近几条
       FocusBanner hide [分钟]            隐藏提示条：不填则直到 show；填分钟数则暂时隐藏
       FocusBanner show                   立即显示提示条
@@ -334,6 +348,17 @@ func runCommand(_ arguments: [String], on state: inout FocusState, now: Date) th
             let chosen = try goal(target)
             if chosen.isPaused != paused { state.togglePause(chosen.id, now: now) }
         }
+    case "hide-goal", "show-goal":
+        let hidden = arguments.first == "hide-goal"
+        guard !target.isEmpty else {
+            throw CommandError(message: "用法：\(arguments.first ?? "") <序号|id|all>。")
+        }
+        if target == "all" {
+            state.setAllHidden(hidden)
+        } else {
+            state.setHidden(try goal(target).id, hidden)
+        }
+        reply["hidden"] = hidden
     case "history":
         guard let limit = target.isEmpty ? Int.max : Int(target), limit >= 0 else {
             throw CommandError(message: "条数需要是非负整数。")
@@ -346,6 +371,7 @@ func runCommand(_ arguments: [String], on state: inout FocusState, now: Date) th
         var entry = describe(goal, at: now)
         entry["index"] = index + 1
         entry["paused"] = goal.isPaused
+        entry["hiddenOnBanner"] = goal.isHiddenOnBanner
         return entry
     }
     if let idleSince = state.idleSince { reply["idleSeconds"] = Int(max(0, now.timeIntervalSince(idleSince))) }
@@ -652,22 +678,27 @@ final class BannerPanel: NSPanel {
 
     func render(state: FocusState, on screen: NSScreen, position: NSPoint? = nil,
                 rowLimit: Int = 3, now: Date = Date()) {
-        let titles = state.goals.map { $0.isPaused ? "⏸ \($0.title)" : $0.title }
-        let pausedFlags = state.goals.map(\.isPaused)
-        let multiple = titles.count > 1
+        let shown = state.goals.filter { !$0.isHiddenOnBanner }
+        let hiddenCount = state.goals.count - shown.count
+        let allHidden = hiddenCount > 0 && shown.isEmpty
+        let titles = allHidden ? ["\(hiddenCount) 项已隐藏"] : shown.map { $0.isPaused ? "⏸ \($0.title)" : $0.title }
+        let pausedFlags = allHidden ? [false] : shown.map(\.isPaused)
+        let multiple = !allHidden && titles.count > 1
         let rows = multiple ? min(rowLimit, titles.count) : 0
         let listChanged = titles != displayedTitles || rows != visibleRows
-        let duration = state.goals.first?.duration(at: now) ?? state.idleDuration(at: now) ?? "00:00:00"
+        let duration = allHidden
+            ? elapsedTime(state.goals.reduce(0) { $0 + $1.seconds(at: now) })
+            : shown.first?.duration(at: now) ?? state.idleDuration(at: now) ?? "00:00:00"
         let timerWidthChanged = timerLabel.stringValue.count != duration.count
 
         if !multiple && timerLabel.stringValue != duration { timerLabel.stringValue = duration }
         if listChanged {
             idleRow.isHidden = multiple
-            titleLabel.stringValue = state.goals.first?.displayTitle ?? "无所事事"
+            titleLabel.stringValue = allHidden ? titles[0] : (shown.first?.displayTitle ?? "无所事事")
             countLabel.isHidden = !multiple
             goalClip.isHidden = !multiple
             rebuildGoals(multiple ? titles : [], paused: multiple ? pausedFlags : [], rows: rows,
-                         running: state.goals.filter { !$0.isPaused }.count, now: now)
+                         running: shown.filter { !$0.isPaused }.count, now: now)
         }
 
         let screenFrame = screen.frame
@@ -675,7 +706,7 @@ final class BannerPanel: NSPanel {
         if !multiple && (listChanged || timerWidthChanged) {
             measuredWidth = ceil(idleRow.fittingSize.width) + (40 * appliedScale).rounded()
         }
-        let durationChanged = multiple && updateDurations(state.goals, now: now)
+        let durationChanged = multiple && updateDurations(shown, now: now)
         let widthLimit = min(screenFrame.width - 24, appliedScale == 1 ? 1040 : (1040 * appliedScale).rounded())
         let width = min(measuredWidth + (multiple ? durationColumnWidth : 0), widthLimit)
         let singleHeight: CGFloat = appliedScale == 1 ? 60 : max(36, (60 * appliedScale).rounded())
@@ -962,9 +993,10 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !goals.isEmpty {
             let editMenu = NSMenu()
             let pauseMenu = NSMenu()
+            let displayMenu = NSMenu()
             for (index, goal) in goals.enumerated() {
                 let visibleTitle = goal.title.count > 48 ? String(goal.title.prefix(48)) + "…" : goal.title
-                let stateLabel = goal.isPaused ? "暂停中" : "进行中"
+                let stateLabel = (goal.isPaused ? "暂停中" : "进行中") + (goal.isHiddenOnBanner ? "·已隐藏" : "")
                 let numberedTitle = "\(index + 1). \(visibleTitle)（\(stateLabel)）"
                 let endTitle = goals.count == 1 ? "结束当前目标（\(stateLabel)）" : "结束「\(numberedTitle)」"
                 menu.insertItem(goalMenuItem(endTitle, goal: goal, action: #selector(endGoal(_:))), at: index + 1)
@@ -972,6 +1004,9 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let pauseAction = goal.isPaused ? "继续" : "暂停"
                 pauseMenu.addItem(goalMenuItem("\(pauseAction)「\(numberedTitle)」", goal: goal,
                                              action: #selector(togglePause(_:))))
+                let displayAction = goal.isHiddenOnBanner ? "显示" : "隐藏"
+                displayMenu.addItem(goalMenuItem("\(displayAction)「\(numberedTitle)」", goal: goal,
+                                                 action: #selector(toggleGoalHidden(_:))))
             }
             var controls: [NSMenuItem] = []
             if goals.count > 1 && goals.contains(where: { !$0.isPaused }) {
@@ -992,6 +1027,9 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let editItem = NSMenuItem(title: "编辑目标…", action: nil, keyEquivalent: "")
             editItem.submenu = editMenu
             controls.append(editItem)
+            let displayItem = NSMenuItem(title: "在提示条中显示或隐藏", action: nil, keyEquivalent: "")
+            displayItem.submenu = displayMenu
+            controls.append(displayItem)
             for (offset, item) in controls.enumerated() {
                 item.tag = 1
                 item.target = self
@@ -1177,6 +1215,13 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func togglePause(_ item: NSMenuItem) {
         guard let id = item.representedObject as? UUID else { return }
         store.state.togglePause(id)
+        updateBanner()
+    }
+
+    @objc private func toggleGoalHidden(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID,
+              let goal = store.state.goals.first(where: { $0.id == id }) else { return }
+        store.state.setHidden(id, !goal.isHiddenOnBanner)
         updateBanner()
     }
 
@@ -1687,7 +1732,43 @@ final class FocusApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
               "toggling again hides until manually restored")
         testApp.toggleBanner()
         check(testDefaults.bool(forKey: "bannerVisible") == true, "toggling once more restores the banner")
-        print("Parallel timers, pause/resume, sleep pause, history, layout, opacity, unified size, rename, display commands, menu state labels, anchored border resize, right-click menu, mixed pause display, paste, temporary hide and command checks passed.")
+        var hiddenState = FocusState(now: start)
+        hiddenState.saveGoal("上屏目标", now: start)
+        hiddenState.saveGoal("隐藏目标", now: start)
+        let hiddenID = hiddenState.goals[1].id
+        let hideReply = try? runCommand(["hide-goal", "2"], on: &hiddenState, now: start.addingTimeInterval(7))
+        check(hiddenState.goals[1].isHiddenOnBanner && !hiddenState.goals[0].isHiddenOnBanner
+              && !hiddenState.goals[1].isPaused
+              && hiddenState.goals[1].duration(at: start.addingTimeInterval(7)) == "00:00:07"
+              && (hideReply?["goals"] as? [[String: Any]])?.map { $0["hiddenOnBanner"] as? Bool } == [false, true],
+              "hiding one goal keeps its timer running and reports its hidden flag")
+        panel.render(state: hiddenState, on: screen, rowLimit: 3, now: start.addingTimeInterval(7))
+        let visibleTexts = panel.contentView.map { labels(in: $0).map(\.stringValue) } ?? []
+        check(!visibleTexts.contains { $0.contains("隐藏目标") } && visibleTexts.contains { $0.contains("上屏目标") },
+              "the banner omits a hidden goal while showing the remaining one")
+        _ = try? runCommand(["hide-goal", "all"], on: &hiddenState, now: start.addingTimeInterval(8))
+        panel.render(state: hiddenState, on: screen, rowLimit: 3, now: start.addingTimeInterval(8))
+        let allHiddenTexts = panel.contentView.map { labels(in: $0).map(\.stringValue) } ?? []
+        check(allHiddenTexts.contains("2 项已隐藏"), "hiding every goal shows a compact summary instead of a blank banner")
+        menuState = hiddenState
+        testApp.store.state = menuState
+        let hiddenMenu = NSMenu()
+        for _ in 1...10 { hiddenMenu.addItem(NSMenuItem(title: "", action: nil, keyEquivalent: "")) }
+        testApp.menuNeedsUpdate(hiddenMenu)
+        let hiddenLabels = hiddenMenu.items.map(\.title)
+            + hiddenMenu.items.flatMap { $0.submenu?.items.map(\.title) ?? [] }
+        check(hiddenLabels.contains { $0.contains("·已隐藏") }
+              && hiddenLabels.contains { $0.hasPrefix("显示「") && $0.contains("隐藏目标") },
+              "the menu marks hidden goals and offers a way to show them again")
+        let displaySubmenu = hiddenMenu.items.compactMap { $0.submenu }.first { $0.items.contains { $0.action == #selector(toggleGoalHidden(_:)) } }
+        check(displaySubmenu != nil, "the menu exposes per-goal display toggles")
+        _ = try? runCommand(["show-goal", hiddenID.uuidString], on: &hiddenState, now: start.addingTimeInterval(9))
+        check(!hiddenState.goals[1].isHiddenOnBanner, "show-goal restores a hidden goal by id")
+        _ = try? runCommand(["show-goal", "all"], on: &hiddenState, now: start.addingTimeInterval(10))
+        check(hiddenState.goals.allSatisfy { !$0.isHiddenOnBanner }, "show-goal all restores every goal")
+        check((try? runCommand(["hide-goal", "empty"], on: &hiddenState, now: start)) == nil,
+              "an invalid hide-goal argument changes nothing")
+        print("Parallel timers, pause/resume, sleep pause, history, layout, opacity, unified size, rename, per-goal banner visibility, display commands, menu state labels, anchored border resize, right-click menu, mixed pause display, paste, temporary hide and command checks passed.")
     }
 }
 
